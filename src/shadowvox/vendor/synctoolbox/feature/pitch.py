@@ -94,7 +94,7 @@ def audio_to_pitch_features(f_audio: np.ndarray,
     for midi_pitch in range(midi_min, midi_max + 1):
         if verbose and midi_pitch % 10 == 0:
             print(midi_pitch, end="")
-        else:
+        elif verbose:
             print(".", end="")
         index = get_fs_index(midi_pitch)
         f_filtfilt = signal.sosfiltfilt(x=wav_ds[index], sos=h[midi_pitch])
@@ -132,7 +132,7 @@ def __visualize_pitch(f_pitch: np.ndarray,
     if log_comp_gamma != 0:
         f_image = np.log(1 + log_comp_gamma * f_image)
 
-        plot_title += f' log-compressed with $\gamma={log_comp_gamma}$'
+        plot_title += rf' log-compressed with $\gamma={log_comp_gamma}$'
 
     fig, ax, im = plot_matrix(X=f_image, extent=[0, f_pitch.shape[1]/feature_rate, midi_min, midi_max+1],
                               title=plot_title, ylabel='MIDI Pitch', xlabel="Time (seconds)", figsize=(9, 9),

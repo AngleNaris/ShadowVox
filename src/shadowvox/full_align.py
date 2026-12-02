@@ -146,7 +146,7 @@ def _gap_groups(dry_t, ref_t, source_gap):
 
 
 def plan_segments(dry_t, ref_t, dry_seconds, ref_seconds, voiced, anchors=None, offset=0.,
-                  acoustic_trusted=None, strength=1., max_rate=.10):
+                  acoustic_trusted=None, strength=1., max_rate=.10, keep_position_at_zero=False):
     """完整覆盖原声、相邻端点相接；保护区的位移与速度严格保持基线。
 
     offset 是已核实的整段位移。局部证据不足或超过 150ms 时不执行；
@@ -188,11 +188,13 @@ def plan_segments(dry_t, ref_t, dry_seconds, ref_seconds, voiced, anchors=None, 
         delta[i] = np.clip(delta[i], delta[i + 1] - step, delta[i + 1] + step)
     delta *= float(np.clip(strength, 0., 1.))
     # 提前整轨时延后参考，完整保留开头，而不是剪掉源波形。
-    reference_shift = max(0., -offset)
-    target = source + offset + reference_shift + delta
+    placement = 0. if keep_position_at_zero and not strength else offset
+    reference_shift = max(0., -placement)
+    target = source + placement + reference_shift + delta
     cuts = np.r_[0, np.flatnonzero(np.diff(allowed.astype(np.int8))) + 1, len(allowed)]
     pieces = [{"source": source[a:b + 1], "target": target[a:b + 1], "protected": not bool(allowed[a])}
               for a, b in zip(cuts, cuts[1:])]
+    pieces[0]['reference_shift'] = reference_shift
     protected = [[float(p["target"][0]), float(p["target"][-1])] for p in pieces if p["protected"]]
     rates = np.diff(target) / np.diff(source)
     stats = {
@@ -209,7 +211,7 @@ def plan_segments(dry_t, ref_t, dry_seconds, ref_seconds, voiced, anchors=None, 
         "rate_min": round(float(rates.min()), 6), "rate_max": round(float(rates.max()), 6),
         "rate_clipped_ratio": round(float(np.mean(np.abs(rates - 1) >= rate - 1e-7)), 3) if rate else 0.,
         "order_preserved": True, "continuous_source_coverage": True,
-        "applied": bool(np.max(np.abs(delta)) > 1e-4 or abs(offset) > 1e-4),
+        "applied": bool(np.max(np.abs(delta)) > 1e-4 or abs(placement) > 1e-4),
     }
     return pieces, stats
 
@@ -469,24 +471,47 @@ def render_segments(dry, pieces, sr, start=0, end=None, *, checkpoint=None):
 
 
 def align(dry, reference, sr, use_lyrics=True, log=print, strength=1., capture=None, max_rate=.10,
-          backend='legacy', offset_hint=0., *, lyrics=(), dry_f0=None, ref_f0=None):
+          backend='legacy', offset_hint=0., *, lyrics=(), dry_f0=None, ref_f0=None, language='auto'):
+    whisper_model = None
+    if backend == 'multilingual' and language == 'auto' and use_lyrics:
+        try:
+            from .lyric_anchors import detect_predominant_language
+            whisper_model, is_zh, probe = detect_predominant_language(
+                dry, reference, sr, dry_f0=dry_f0, ref_f0=ref_f0)
+            if is_zh:
+                log(f"[节奏] 自动识别语种为中文（{probe['zh_hits']}/{probe['confident']} 窗），使用中文音素对齐")
+                backend = 'hubertfa_zh'
+        except Exception:
+            whisper_model = None
     if backend == 'hubertfa_zh':
         from .hubert_alignment import align as chinese_align
-        return chinese_align(dry,reference,sr,log,strength,capture,max_rate,offset_hint,
-                             lyrics=lyrics,dry_f0=dry_f0,ref_f0=ref_f0)
+        out, stats = chinese_align(dry, reference, sr, log, strength, capture, max_rate, offset_hint,
+                                   lyrics=lyrics, dry_f0=dry_f0, ref_f0=ref_f0,
+                                   whisper_model=whisper_model)
+        if language == 'auto':
+            stats['requested_language'] = 'auto'
+        return out, stats
     c1, o1 = features(dry, sr)
     c2, o2 = features(reference, sr)
     dry_t, ref_t = _warping_path(c1, o1, c2, o2)
     voiced = singing(dry, sr)
     anchors = None
     candidates = []
+    verified = []
     lyric_error = None
+    multilingual = backend == 'multilingual'
     offset, global_reliable = 0., False
     if use_lyrics:
-        from .lyric_anchors import find_anchors
         log("[节奏] 检查顺序一致的字句与声学证据")
         try:
-            candidates = find_anchors(dry, reference, sr, 0.)
+            if multilingual:
+                from .lyric_anchors import recognize_anchors
+                extra = dict(model=whisper_model) if whisper_model is not None else {}
+                candidates, verified = recognize_anchors(dry, reference, sr,
+                    language=None if language == 'auto' else language, lyrics=lyrics, **extra)
+            else:
+                from .lyric_anchors import find_anchors
+                candidates = find_anchors(dry, reference, sr, 0.)
             candidates = [(a, b) for a, b in candidates if 0 < a < len(dry)/sr - .1 and
                           0 < b < len(reference)/sr - .1]
         except Exception as exc:
@@ -499,14 +524,17 @@ def align(dry, reference, sr, use_lyrics=True, log=print, strength=1., capture=N
             dry_t, ref_t = _warping_path(c1, o1, c2, o2, anchors)
         else:
             anchors = []
+            if multilingual:
+                offset, global_reliable = 0., False
         log(f"[节奏] 接受 {len(anchors)} 个锚点，拒绝 {len(candidates)-len(anchors)} 个；不外推未匹配片段")
     acoustic_trusted = _acoustic_support(c1, c2, dry_t, ref_t, voiced, anchors, offset)
     plan = dict(dry_t=dry_t, ref_t=ref_t, dry_seconds=len(dry)/sr, ref_seconds=len(reference)/sr,
-                voiced=voiced, anchors=anchors, offset=offset, acoustic_trusted=acoustic_trusted)
+                voiced=voiced, anchors=anchors, offset=offset, acoustic_trusted=acoustic_trusted,
+                keep_position_at_zero=multilingual)
     pieces, stats = plan_segments(**plan, strength=strength, max_rate=max_rate)
     if capture is not None:
-        capture['rhythm_plan'] = dict(plan, correspondence_trusted=_correspondence_support(
-            c1, c2, dry_t, ref_t, voiced, anchors, offset))
+        capture['rhythm_plan'] = dict(plan, backend=('multilingual' if multilingual else backend),
+            correspondence_trusted=_correspondence_support(c1, c2, dry_t, ref_t, voiced, anchors, offset))
     length = max(len(reference) + round(stats['reference_shift_seconds'] * sr),
                  round(pieces[-1]['target'][-1] * sr))
     out, _ = render_segments(dry, pieces, sr, end=length)
@@ -535,4 +563,8 @@ def align(dry, reference, sr, use_lyrics=True, log=print, strength=1., capture=N
                  global_offset_reliable=global_reliable)
     if lyric_error:
         stats['lyric_error'] = lyric_error
+    if multilingual:
+        accepted_times = {b for _, b in anchors or []}
+        stats.update(language=language, lrc_windows=sum(bool(times & accepted_times) for times in verified),
+                     vocal_preserve_intervals_seconds=stats['protected_intervals_seconds'])
     return out, stats

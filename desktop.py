@@ -7,12 +7,14 @@ if not getattr(sys,"frozen",False):
 
 
 def main():
-    if len(sys.argv)==3 and sys.argv[1] in ('--density-worker','--master-worker'):
+    if len(sys.argv)==3 and sys.argv[1] in ('--density-worker','--master-worker','--effect-worker'):
         from shadowvox.vst_worker import serve
         if sys.argv[1] == '--density-worker':
             from shadowvox.density import densify as render
-        else:
+        elif sys.argv[1] == '--master-worker':
             from shadowvox.mastering import finalize as render
+        else:
+            from shadowvox.vst_host import render_effect as render
         return serve(Path(sys.argv[2]), render)
     # 冷启动离线验收：拒绝 Python 层外部连接；正常运行不启用该钩子。
     import os

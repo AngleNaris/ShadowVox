@@ -1,8 +1,15 @@
 """复用已分析素材，后台重算播放位置附近的草稿。"""
+from pathlib import Path
+
 import numpy as np
 
 from . import audio, config as C
 from .pipeline import render_waveform
+
+
+def _repair_key(declip, effects):
+    effect = (effects or {}).get('declip')
+    return (effect['path'], tuple(effect['revision'])) if effect else declip
 
 
 class PreviewCache:
@@ -10,43 +17,53 @@ class PreviewCache:
         self.data = capture
         self.report = report
         self.initial = capture['options']
-        self.fixed = capture['dry_before_denoise'] if self.initial['declip'] else None
+        self.initial_repair = _repair_key(self.initial['declip'], self.initial.get('vst_effects'))
+        self.fixed = capture['dry_before_denoise'] if self.initial_repair else None
+        self.fixed_key = self.initial_repair
         self.cleaned = {}
         if 'denoised_dry' in capture:
-            self.cleaned[self.initial['declip']] = capture['denoised_dry']
+            self.cleaned[self.initial_repair] = capture['denoised_dry']
         self.cleaned_chunks = {}
         self.extractor = None
         self.full_shift = None
         self.shift_detail = None
 
-    def source(self, opts, segment=None):
-        from .repair import repair_clipping
+    def repaired_source(self, opts, key, checkpoint):
+        from .repair import prepare_vocal
+
         raw = self.data['dry_input']
-        if opts.declip:
-            if self.fixed is None:
-                self.fixed = repair_clipping(raw, C.VOC_SR)[0]
-            source = self.fixed
-        else:
-            source = raw
+        if not key:
+            return raw
+        if self.fixed is None or self.fixed_key != key:
+            effect = (opts.vst_effects or {}).get('declip')
+            self.fixed, _ = prepare_vocal(raw, C.VOC_SR, opts.declip, effect, checkpoint=checkpoint)
+            self.cleaned.pop(self.fixed_key, None)
+            self.cleaned_chunks.clear()
+            self.fixed_key = key
+        return self.fixed
+
+    def source(self, opts, segment=None, *, checkpoint=None):
+        repair_key = _repair_key(opts.declip, opts.vst_effects)
+        source = self.repaired_source(opts, repair_key, checkpoint)
         if not opts.denoise or not opts.denoise_strength:
             return source
-        if opts.declip not in self.cleaned:
+        if repair_key not in self.cleaned:
             from .denoise import process
             if segment is None:
-                self.cleaned[opts.declip] = process(source, C.VOC_SR)
+                self.cleaned[repair_key] = process(source, C.VOC_SR)
             else:
                 a = max(0, int(segment[0] - C.VOC_SR))
                 b = min(len(source), int(segment[1] + C.VOC_SR))
                 if b <= a:
                     return source
-                key = (opts.declip, a, b)
+                key = (repair_key, a, b)
                 if key not in self.cleaned_chunks:
                     self.cleaned_chunks.clear()
                     self.cleaned_chunks[key] = process(source[a:b], C.VOC_SR)
                 local = source.copy()
                 local[a:b] += (self.cleaned_chunks[key] - source[a:b]) * opts.denoise_strength
                 return local
-        clean = self.cleaned[opts.declip]
+        clean = self.cleaned[repair_key]
         if opts.denoise_strength == 1:
             return clean
         return source + (clean - source) * opts.denoise_strength
@@ -57,13 +74,14 @@ class PreviewCache:
         plan = self.data.get('rhythm_plan')
         if plan is None:
             hint = 0.
-            if opts.alignment_backend == 'hubertfa_zh':
+            backend = opts.full_alignment_backend
+            if backend == 'hubertfa_zh' or (backend == 'multilingual' and opts.alignment_language == 'auto'):
                 from .rhythm import wide_onset_offset
                 hint = -wide_onset_offset(self.data['input_f0'], self.data['ref_f0'])
             align(source, self.data['reference_original'], C.VOC_SR, log=lambda _: None,
                   strength=0., capture=self.data, max_rate=opts.rhythm_max_rate,
-                  backend=opts.alignment_backend, offset_hint=hint, lyrics=self.data.get('lyrics', ()),
-                  dry_f0=self.data.get('input_f0'), ref_f0=self.data.get('ref_f0'))
+                  backend=backend, offset_hint=hint, lyrics=self.data.get('lyrics', ()),
+                  dry_f0=self.data.get('input_f0'), ref_f0=self.data.get('ref_f0'), language=opts.alignment_language)
             plan = self.data['rhythm_plan']
         if plan.get('backend') == 'hubertfa_zh':
             from .hubert_alignment import plan_segments as chinese_plan
@@ -72,7 +90,7 @@ class PreviewCache:
         pieces, stats = plan_segments(plan['dry_t'], plan['ref_t'], plan['dry_seconds'],
             plan['ref_seconds'], plan['voiced'], anchors=plan['anchors'], offset=plan['offset'],
             acoustic_trusted=plan['acoustic_trusted'], strength=strength,
-            max_rate=opts.rhythm_max_rate)
+            max_rate=opts.rhythm_max_rate, keep_position_at_zero=plan.get('keep_position_at_zero', False))
         return pieces, stats, plan['offset']
 
     @staticmethod
@@ -105,10 +123,14 @@ class PreviewCache:
         pitch_reference = {}
         if mapping is not None:
             from .full_align import pitch_mapping
-            from .align import augment_pitch_correspondence
             times, valid = pitch_mapping(*mapping, len(dry_f0), C.F0_FRAME_RATE, start/C.VOC_SR)
-            rel_times, valid, _ = augment_pitch_correspondence(
-                dry_f0, ref_f0, times - start / C.VOC_SR, valid, fps=C.F0_FRAME_RATE)
+            rel_times = times - start / C.VOC_SR
+            plan = mapping[1]
+            plan_backend = plan.get('backend', opts.full_alignment_backend)
+            if plan_backend != 'multilingual' or (opts.rhythm and opts.rhythm_strength > 0 and plan.get('anchors')):
+                from .align import augment_pitch_correspondence
+                rel_times, valid, _ = augment_pitch_correspondence(
+                    dry_f0, ref_f0, rel_times, valid, fps=C.F0_FRAME_RATE)
             pitch_reference = dict(reference_times=rel_times, reference_valid=valid)
             protected = []
         shift = estimate_shift(dry_f0, ref_f0, strength=opts.strength,
@@ -137,11 +159,14 @@ class PreviewCache:
         local_reference = None
         reference_shift = self.report.get('rhythm', {}).get('reference_shift_seconds',0.)
         gate = self.data.get('gap_keep_intervals')
-        same_source = all(getattr(opts, key) == self.initial[key] for key in
-                          ('denoise', 'denoise_strength', 'declip', 'rhythm', 'rhythm_strength', 'rhythm_max_rate'))
-        chinese_pitch = (opts.alignment_backend == 'hubertfa_zh' and opts.rhythm_mode == 'full'
-                         and opts.pitch_mode == 'register' and opts.strength)
-        if chinese_pitch and not self.data.get('pitch_reference'):
+        repair_key = _repair_key(opts.declip, opts.vst_effects)
+        if (effect := (opts.vst_effects or {}).get('declip')) and not Path(effect['path']).exists():
+            from .vst_host import EffectError, effect_error_label
+
+            raise EffectError(f'{effect_error_label("declip", effect)}：插件文件不存在')
+        same_source = repair_key == self.initial_repair and all(getattr(opts, key) == self.initial[key] for key in
+                          ('denoise', 'denoise_strength', 'rhythm', 'rhythm_strength', 'rhythm_max_rate'))
+        if opts.needs_pitch_mapping and not self.data.get('pitch_reference'):
             same_source = False
         detail = (opts.register_detail, opts.max_shift_cents, opts.large_note_limit_cents)
         original_detail = (self.initial.get('register_detail',0.),self.initial.get('max_shift_cents',450.),
@@ -190,8 +215,8 @@ class PreviewCache:
         else:
             mapping = None
             stats = {}
-            if (opts.rhythm and opts.rhythm_strength) or chinese_pitch:
-                raw = self.data['dry_before_denoise'] if self.initial['declip'] else self.data['dry_input']
+            if (opts.rhythm and opts.rhythm_strength) or opts.needs_pitch_mapping:
+                raw = self.repaired_source(opts, repair_key, checkpoint)
                 pieces, stats, _ = self.plan(opts, raw)
                 check()
                 reference_shift = stats['reference_shift_seconds']
@@ -201,14 +226,14 @@ class PreviewCache:
                     if hi > lo:
                         bounds.extend(np.interp([lo, hi], piece['target'], piece['source']))
                 segment = (min(bounds)*sr, max(bounds)*sr) if bounds else (0, 0)
-                source = self.source(opts, segment=segment)
+                source = self.source(opts, segment=segment, checkpoint=checkpoint)
                 check()
                 vocal, protected = self._warped(source, pieces, start, end, checkpoint=checkpoint)
                 mapping = (pieces, self.data['rhythm_plan'])
             else:
                 move = 0.
                 reference_shift = 0.
-                source = self.source(opts, segment=(start-move*sr, end-move*sr))
+                source = self.source(opts, segment=(start-move*sr, end-move*sr), checkpoint=checkpoint)
                 check()
                 vocal = self._placed(source, start, end, move)
                 protected = []
@@ -221,9 +246,12 @@ class PreviewCache:
             vocal *= self.data['vocal_normalization'] * 10 ** (opts.vocal_gain_db / 20)
             if opts.mute_reference_gaps:
                 from .vocal_gate import keep_intervals
+                plan_backend = mapping[1].get('backend', opts.full_alignment_backend) if mapping else opts.full_alignment_backend
+                preserve = (protected if plan_backend == 'multilingual'
+                            else stats.get('vocal_preserve_intervals_seconds', ()))
                 gate, _ = keep_intervals(self.data['reference_singing'], self.data.get('source_singing', ()), sr,
                     pieces=mapping[0] if mapping else None, reference_shift=reference_shift,
-                    protected=stats.get('vocal_preserve_intervals_seconds', ()))
+                    protected=preserve)
         check()
         if opts.mute_reference_gaps and not reused_vocal:
             from .vocal_gate import mute_gaps
@@ -253,7 +281,8 @@ class PreviewCache:
                 deessing=opts.mix_deess, harmonics=opts.mix_harmonics, reverb=opts.mix_reverb, delay_amount=opts.mix_delay,
                 duck=opts.mix_duck, reference_vocal=reference,
                 vocal_gain_db=opts.vocal_gain_db, gain_db=gain_db, profile=opts.mix_profile,
-                vocal_diagnosis=self.data.get('vocal_diagnosis'))
+                vocal_diagnosis=self.data.get('vocal_diagnosis'), vst_effects=opts.vst_effects,
+                checkpoint=checkpoint, vocal_eq=opts.vocal_eq)
             check()
             if opts.fixed_master:
                 if opts.master_density and baseline.get('input_lufs') is not None:

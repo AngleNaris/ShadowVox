@@ -5,7 +5,9 @@
 import math
 import re
 import unicodedata
+from bisect import bisect_left
 from collections import Counter
+from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 
@@ -364,13 +366,139 @@ def match_words(dry_words, ref_words, offset=0.):
     return reliable
 
 
-def find_anchors(dry, reference, sr, offset=0.):
-    import whisper
+def _guide_reference(words, lyrics):
+    """用有足够识别证据的 LRC 行筛选原唱词，时间仍取自实际音频。"""
+    times = [word[0] for word in words]
+    guided, verified = [], []
+    cursor = 0
+    for index, (start, text) in enumerate(lyrics):
+        next_start = lyrics[index + 1][0] if index + 1 < len(lyrics) else math.inf
+        lo = bisect_left(times, start - .45, cursor)
+        hi = bisect_left(times, min(next_start - .45, start + 12.), lo)
+        expected = _tokens(text)
+        blocks = SequenceMatcher(None, expected, [word[1] for word in words[lo:hi]], autojunk=False)
+        matched = [word for _, begin, size in blocks.get_matching_blocks()
+                   for word in words[lo + begin:lo + begin + size]]
+        if (len(matched) < max(3, math.ceil(.65 * len(expected)), math.ceil(.5 * (hi - lo)))
+                or len({word[1] for word in matched}) < 2):
+            continue
+        guided.extend(words[cursor:lo])
+        guided.extend(matched)
+        verified.append({word[0] for word in matched})
+        cursor = hi
+    return guided + words[cursor:], verified
 
-    model = whisper.load_model(str(C.MODELS / "whisper-base.pt"), device="cpu")
-    ref_words, _ = _recognize(model, reference, sr, split_on_pauses=False)
-    dry_words, _ = _recognize(model, dry, sr, split_on_pauses=False)
-    if _needs_phrase_recognition(dry_words, ref_words):
+
+def _probe_windows(x, sr, f0_track=None):
+    """挑选有声密度高、分布全曲的探测窗，避开纯前奏/吉他间奏/掌声。"""
+    from .full_align import singing
+
+    if f0_track is not None and len(f0_track) >= 10:
+        n = len(f0_track) // 10
+        active = np.mean((np.asarray(f0_track[:n * 10]) > 0).reshape(n, 10), axis=1) >= 0.2
+        if int(active.sum()) < 10:
+            active = singing(x, sr)
+    else:
+        active = singing(x, sr)
+    idx = np.flatnonzero(active)
+    if len(idx) < 10:
+        return []
+    dur = len(x) / float(sr)
+    first_s = float(idx[0]) / 10.0
+    last_s = min(dur, float(idx[-1] + 1) / 10.0)
+    span = max(0.0, last_s - first_s)
+    if span <= 35.0:
+        if span >= 16.0:
+            mid = first_s + span / 2.0
+            return [(first_s, mid), (mid, last_s)]
+        return [(first_s, min(dur, first_s + 30.0))]
+
+    zones = np.linspace(first_s, last_s, 5)
+    windows = []
+    win_cells = 200  # 20s @ 10Hz
+    for lo_s, hi_s in zip(zones[:-1], zones[1:]):
+        a = max(0, int(round(lo_s * 10)))
+        b = min(len(active), int(round(hi_s * 10)))
+        if b - a < 20:
+            continue
+        # 在该分区内找有声密度最高（至少 20%）的 20s 起点
+        step = 10
+        best_s, best_density = None, 0.0
+        for s_cell in range(a, max(a + 1, b - 40), step):
+            e_cell = min(len(active), s_cell + win_cells)
+            dens = float(np.mean(active[s_cell:e_cell]))
+            if dens > best_density:
+                best_density = dens
+                best_s = s_cell / 10.0
+        if best_s is not None and best_density >= 0.20:
+            windows.append((best_s, min(dur, best_s + 30.0)))
+    return windows
+
+
+def detect_predominant_language(dry, reference, sr, *, dry_f0=None, ref_f0=None, model=None):
+    """快速探测干声与原唱是否以中文为主（仅跑 Whisper 编码器语言头，耗时约 1 秒）。
+
+    返回 (model, is_predominantly_chinese, details)。
+    """
+    import torch
+    import whisper
+    from scipy.signal import resample_poly
+
+    torch.set_num_threads(min(8, torch.get_num_threads()))
+    if model is None:
+        model = whisper.load_model(str(C.MODELS / "whisper-base.pt"), device="cpu")
+    probes = []
+    for wave, f0_track in ((dry, dry_f0), (reference, ref_f0)):
+        if wave is None or len(wave) < sr // 2:
+            continue
+        x = resample_poly(wave, 16000, sr).astype(np.float32) if sr != 16000 else np.asarray(wave, np.float32)
+        for w_start, w_end in _probe_windows(x, 16000, f0_track):
+            seg = x[round(w_start * 16000):round(w_end * 16000)]
+            if len(seg) < 1600:
+                continue
+            mel = whisper.log_mel_spectrogram(whisper.pad_or_trim(seg)).to(model.device)
+            _, probs = model.detect_language(mel)
+            if not isinstance(probs, dict) or not probs:
+                continue
+            top_lang, top_prob = max(probs.items(), key=lambda kv: float(kv[1]))
+            zh_prob = float(probs.get("zh", 0.0))
+            probes.append((str(top_lang), float(top_prob), zh_prob))
+    confident = [p for p in probes if p[1] >= 0.55]
+    zh_hits = sum(1 for lang, _, _ in confident if lang == "zh")
+    mean_zh = float(np.mean([zp for _, _, zp in confident])) if confident else 0.0
+    strong_non_zh = sum(1 for lang, prob, zp in confident if lang != "zh" and prob >= 0.70 and zp < 0.20)
+    if len(confident) >= 2:
+        is_zh = (zh_hits / len(confident) >= 0.75
+                 and mean_zh >= 0.70
+                 and strong_non_zh <= (1 if len(confident) >= 5 else 0))
+    elif len(confident) == 1:
+        is_zh = confident[0][0] == "zh" and confident[0][1] >= 0.85
+    else:
+        is_zh = False
+    details = dict(probes=len(probes), confident=len(confident), zh_hits=zh_hits,
+                   mean_zh_prob=round(mean_zh, 3), strong_non_zh=strong_non_zh)
+    return model, is_zh, details
+
+
+def recognize_anchors(dry, reference, sr, offset=0., *, language=None, lyrics=(), model=None):
+    if model is None:
+        import whisper
+
+        model = whisper.load_model(str(C.MODELS / "whisper-base.pt"), device="cpu")
+    ref_words, _ = _recognize(model, reference, sr, language=language, split_on_pauses=False)
+    dry_words, _ = _recognize(model, dry, sr, language=language, split_on_pauses=False)
+    if language is None and _needs_phrase_recognition(dry_words, ref_words):
         ref_words, _ = _recognize(model, reference, sr)
         dry_words, _ = _recognize(model, dry, sr)
-    return match_words(dry_words, ref_words, offset)
+    baseline = match_words(dry_words, ref_words, offset)
+    if lyrics:
+        guided_words, verified = _guide_reference(ref_words, lyrics)
+        if verified:
+            guided = baseline if guided_words == ref_words else match_words(dry_words, guided_words, offset)
+            if set(baseline).issubset(guided):
+                return guided, verified
+    return baseline, []
+
+
+def find_anchors(dry, reference, sr, offset=0.):
+    return recognize_anchors(dry, reference, sr, offset)[0]

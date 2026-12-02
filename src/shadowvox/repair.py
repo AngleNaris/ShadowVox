@@ -9,6 +9,17 @@ import soundfile as sf
 from . import audio
 
 
+def prepare_vocal(samples, sr, enabled, effect=None, *, checkpoint=None):
+    if effect is not None:
+        from .vst_host import apply_effect
+
+        result, plugin = apply_effect('declip', samples, sr, effect, checkpoint=checkpoint)
+        return result, {'applied': True, 'vst3': plugin}
+    if enabled:
+        return repair_clipping(samples, sr)
+    return samples, {'applied': False, 'disabled': True}
+
+
 def repair_clipping(samples, sr):
     samples = np.asarray(samples,dtype=np.float32)
     at_limit = np.abs(samples) >= .999

@@ -3,6 +3,7 @@ import json
 import re
 import shutil
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 
 import soundfile as sf
@@ -13,7 +14,34 @@ from .signalsmith import ENGINE
 AUDIO_EXTS = {'.wav', '.mp3', '.flac', '.m4a', '.aac', '.ogg', '.aiff', '.wma'}
 DESKTOP_RENDERER = ENGINE
 DEFAULT_PARAMS = dict(correction=50, beauty=50, fusion=50, ratio=0, mixdown=100,
-                      mix_effects=True, dry_has_backing=False)
+                      mix_effects=True, dry_has_backing=False, alignment_language='auto')
+FINE_SCALES = dict(denoise_strength=100, mix_lowcut_hz=1, strength=100, register_detail=100,
+                   rhythm_strength=100, rhythm_max_rate=100, max_shift_cents=1, large_note_limit_cents=1,
+                   mix_eq=100, mix_harmonics=100, mix_compression=100, mix_deess=100,
+                   mix_reverb=100, mix_delay=100, vocal_gain_db=1, mix_duck=100)
+
+
+def _correction_curve(value):
+    detail = max(0, 2 * value - 100)
+    cleanup = min(100, 2 * value)
+    return dict(strength=min(1.5 * value, 50 + .5 * value), rhythm_strength=cleanup,
+                denoise_strength=cleanup, register_detail=detail, rhythm_max_rate=16 + .04 * detail)
+
+
+def _beauty_curve(value):
+    tone = min(100, 2 * value)
+    return dict(mix_lowcut_hz=.75 * tone, mix_eq=2 * value, mix_compression=tone,
+                mix_deess=tone, mix_harmonics=tone)
+
+
+def _fusion_curve(value):
+    return dict(mix_reverb=2 * value, mix_delay=min(100, 2 * value), mix_duck=min(140, 2 * value))
+
+
+MACRO_CURVES = dict(correction=_correction_curve, beauty=_beauty_curve, fusion=_fusion_curve,
+                    ratio=lambda value: dict(vocal_gain_db=.06 * value))
+MACRO_STEPS = {axis: {value: curve(value) for value in range(-100 if axis == 'ratio' else 0, 101)}
+               for axis, curve in MACRO_CURVES.items()}
 
 
 def options_from(p):
@@ -22,31 +50,27 @@ def options_from(p):
     from .pipeline import Options
     from .presets import genre_options
 
+    from .mixing import normalize_vocal_eq
+    language = p.get('alignment_language', DEFAULT_PARAMS['alignment_language'])
+    vocal_eq = normalize_vocal_eq(p.get('vocal_eq'))
     if genre := (p.get('genre_preset') or ''):
-        return genre_options(genre, dry_has_backing=bool(p.get('dry_has_backing')))
+        return replace(genre_options(genre, dry_has_backing=bool(p.get('dry_has_backing'))),
+                       alignment_language=language, vocal_eq=vocal_eq)
     detail, rate, harmonics, density = 0., .16, 1., 1.
     mute_gaps = False
     if 'correction' in p:
-        correction, beauty, fusion, mixdown = (p[k]/100 for k in ('correction','beauty','fusion','mixdown'))
-        cleanup, tone, space = (min(1.,2*x) for x in (correction,beauty,fusion))
+        fine_defaults = {key: value for axis, curve in MACRO_CURVES.items() for key, value in curve(p[axis]).items()}
         if not any(k in p for k in ('strength','rhythm_strength','rhythm','denoise_strength','denoise','declip')):
-            detail = max(0.,2*correction-1)
-            rate += .04*detail
+            detail = fine_defaults['register_detail'] / 100
+            rate = fine_defaults['rhythm_max_rate'] / 100
         if not any(k in p for k in ('mix_lowcut_hz','mix_eq','mix_compression','mix_deess')):
-            harmonics = tone
-        density = mixdown
-        p = {
-            'strength':min(150*correction,50+50*correction),
-            'rhythm':correction > 0., 'rhythm_strength':100*cleanup,
-            'denoise':correction > 0., 'denoise_strength':100*cleanup, 'declip':correction > 0.,
-            'mix_lowcut_hz':75*tone, 'mix_eq':200*beauty, 'mix_compression':100*tone, 'mix_deess':100*tone,
-            'mix_reverb':200*fusion, 'mix_delay':100*space, 'mix_duck':min(140.,200*fusion),
-            'vocal_gain_db':.06*p['ratio'],
-            **p,
-        }
+            harmonics = fine_defaults['mix_harmonics'] / 100
+        density = p['mixdown'] / 100
+        enabled = p['correction'] > 0
+        p = {'rhythm': enabled, 'denoise': enabled, 'declip': enabled, **fine_defaults, **p}
         mute_gaps = bool(p['strength'] or (p['rhythm'] and p['rhythm_strength'])
                          or (p['denoise'] and p['denoise_strength']) or p['declip'])
-    return Options(strength=p['strength']/100, pitch_mode='register', max_shift_cents=450, register_detail=detail,
+    options = Options(strength=p['strength']/100, pitch_mode='register', max_shift_cents=450, register_detail=detail,
         octave='auto', rhythm=bool(p['rhythm']), rhythm_strength=p['rhythm_strength']/100,
         mix=True, mix_effects=bool(p['mix_effects']), comparison=True, renderer=DESKTOP_RENDERER,
         rhythm_mode='full', rhythm_max_rate=rate, denoise=bool(p['denoise']), denoise_strength=p['denoise_strength']/100,
@@ -55,8 +79,52 @@ def options_from(p):
         mix_compression=p['mix_compression']/100, mix_deess=p['mix_deess']/100, mix_harmonics=harmonics,
         mix_reverb=p['mix_reverb']/100, mix_delay=p['mix_delay']/100, mix_duck=p['mix_duck']/100,
         fixed_master=True, target_lufs=TARGET_LUFS, true_peak_ceiling=TRUE_PEAK_CEILING, master_density=density,
-        dry_has_backing=bool(p.get('dry_has_backing')), mute_reference_gaps=mute_gaps,
+        dry_has_backing=bool(p.get('dry_has_backing')), mute_reference_gaps=mute_gaps, alignment_language=language,
+        vocal_eq=vocal_eq,
         mix_profile={'adaptive_eq': True, 'ms_duck': True, 'perceptual_balance': True})
+    fine = p.get('fine_tuning', {})
+    if not fine:
+        return options
+    overrides = {key: float(fine[key]) / scale for key, scale in FINE_SCALES.items() if key in fine}
+    for amount, flag in (('rhythm_strength', 'rhythm'), ('denoise_strength', 'denoise')):
+        if amount in overrides:
+            overrides[flag] = overrides[amount] > 0
+    options = replace(options, **overrides)
+    if 'correction' in p:
+        options.mute_reference_gaps = bool(options.strength or options.declip or
+            (options.rhythm and options.rhythm_strength) or (options.denoise and options.denoise_strength))
+    return options
+
+
+def sound_parameters(params):
+    """Return the active manual settings in the units used by the fine controls."""
+    from .register import LARGE_NOTE_LIMIT_CENTS
+
+    options = options_from(params)
+    values = {key: getattr(options, key) for key in FINE_SCALES}
+    for amount, enabled in (('rhythm_strength', options.rhythm), ('denoise_strength', options.denoise)):
+        if not enabled:
+            values[amount] = 0.
+    if values['large_note_limit_cents'] is None:
+        values['large_note_limit_cents'] = LARGE_NOTE_LIMIT_CENTS
+    return {key: value * FINE_SCALES[key] for key, value in values.items()}
+
+
+def sound_control_values(params):
+    """Read the same effective settings in the fine and linked views without changing the mix."""
+    fine = sound_parameters(params)
+    edited = params.get('fine_tuning', {}).keys() | params.keys()
+    basic = {}
+    for axis, steps in MACRO_STEPS.items():
+        lower, upper = next(iter(steps.values())), steps[100]
+        targets = [(key, fine[key], upper[key] - lower[key]) for key in lower if key in edited]
+        if targets:
+            def distance(value):
+                error = sum(((steps[value][key] - actual) / span)**2 for key, actual, span in targets)
+                return round(error, 12), abs(value - params[axis])
+
+            basic[axis] = min(steps, key=distance)
+    return {'fine': fine, 'basic': basic}
 
 
 def next_version(folder, stem):
@@ -67,7 +135,7 @@ def next_version(folder, stem):
 
 def export_job(dry, song, output, options, session, *, work=None, log=print, audition=False,
                reference_vocal=None, instrumental=None, save_original_stems=False, save_processed_vocal=False,
-               lyrics_path=None):
+               lyrics_path=None, checkpoint=None):
     from .pipeline import run
     from .reporting import build, html_report
 
@@ -75,7 +143,7 @@ def export_job(dry, song, output, options, session, *, work=None, log=print, aud
     temp = Path(tempfile.mkdtemp(dir=session))/'成品.wav'
     report = run(dry, song, str(temp), work_dir=work, opts=options, log=log, capture=capture,
                  reference_vocal=reference_vocal, instrumental=instrumental, capture_vocal_mix=save_processed_vocal,
-                 lyrics_path=lyrics_path)
+                 lyrics_path=lyrics_path, checkpoint=checkpoint)
     stems = {}
     if save_original_stems:
         stems.update(reference_vocal=capture['reference_original'], instrumental=capture['inst_original'])
@@ -146,13 +214,14 @@ def run_batch(items, output, params, *, work=None, log=print, update=lambda _: N
             for path in (dry, *reference.values()):
                 if not path.is_file() or path.suffix.lower() not in AUDIO_EXTS:
                     raise ValueError(f'音频文件不可用：{path}')
-            options = options_from(dict(params, dry_has_backing=item.get('dry_has_backing', params.get('dry_has_backing', False))))
+            overrides = {key: item[key] for key in ('dry_has_backing', 'alignment_language') if key in item}
+            options = options_from({**params, **overrides})
             with tempfile.TemporaryDirectory(prefix='shadowvox-batch-') as session:
                 result = export_job(dry, reference.pop('song', None), output, options, session, work=work,
                                     log=checkpoint, **reference,
                                     save_original_stems=bool(params.get('save_original_stems')),
                                     save_processed_vocal=bool(params.get('save_processed_vocal')),
-                                    lyrics_path=params.get('lyrics_path'))
+                                    lyrics_path=item.get('lyrics_path', params.get('lyrics_path')))
             status = dict(index=index, state='done', output=result['path'], html=result['html'])
         except InterruptedError:
             status = dict(index=index, state='cancelled')

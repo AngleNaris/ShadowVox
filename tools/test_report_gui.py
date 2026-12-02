@@ -30,18 +30,30 @@ def main():
     QSettings.setDefaultFormat(QSettings.Format.IniFormat)
     QSettings.setPath(QSettings.Format.IniFormat,QSettings.Scope.UserScope,str(C.DATA_ROOT))
     base.OUT = OUT
-    saved = json.loads((ACTUAL/'青花瓷_报告验证.report.json').read_text(encoding='utf-8'))
-    payload = visual_payload(saved,saved['audio_analysis'],1,saved['output'])
-    tracks,sr,stats = prepare(saved['comparison_before'],saved['output'])
+    fixture_json = ACTUAL/'青花瓷_报告验证.report.json'
+    if fixture_json.is_file():
+        saved = json.loads(fixture_json.read_text(encoding='utf-8'))
+        before_wav, output_wav = saved['comparison_before'], saved['output']
+        payload = visual_payload(saved,saved['audio_analysis'],1,output_wav)
+        tracks,sr,stats = prepare(before_wav,output_wav)
+    else:
+        from shadowvox.jobs import DEFAULT_PARAMS, export_job, options_from
+        fixture_dir = OUT/'fixture'; fixture_dir.mkdir(exist_ok=True)
+        res = export_job(ROOT/'tools/_selftest/dry.wav', ROOT/'tools/_selftest/song.wav',
+                         fixture_dir, options_from(DEFAULT_PARAMS), str(fixture_dir), audition=True)
+        saved = json.loads(Path(res['path']).with_suffix('.report.json').read_text(encoding='utf-8'))
+        before_wav, output_wav = res['report']['comparison_before'], res['path']
+        payload = visual_payload(saved,res['analysis'],1,output_wav)
+        tracks,sr,stats = res['tracks'],res['sr'],res['preview']
     h = base.Harness(); w = h.window
     h.until('bridge !== null',20)
     second = OUT/'same_settings_V2.wav'
     if not second.exists():
-        os.link(saved['output'],second)
+        os.link(output_wav,second)
     payload2 = copy.deepcopy(payload)
     payload2.update(version=2,path=str(second),name=second.name)
-    w.bridge.versions = {1:dict(before=saved['comparison_before'],audio=saved['output'],report=payload),
-                        2:dict(before=saved['comparison_before'],audio=str(second),report=payload2)}
+    w.bridge.versions = {1:dict(before=before_wav,audio=output_wav,report=payload),
+                        2:dict(before=before_wav,audio=str(second),report=payload2)}
     w.bridge.load_tracks(1,tracks,sr,stats['gains_db'],select=2)
     h.js('versions = '+json.dumps([dict(n=i,name=p['name'],path=p['path']) for i,p in ((1,payload),(2,payload2))],ensure_ascii=False)+'; current=1; state.ready=true; renderVersions(); 1')
     h.js('renderReport('+json.dumps(payload,ensure_ascii=False)+', "reveal"); switchTab("report"); 1')
@@ -49,38 +61,54 @@ def main():
     checks = {'windows':{},'real_audio':True,
               'renderer_sha256':hashlib.sha256((ROOT/'src/shadowvox/ui/report.js').read_bytes()).hexdigest()}
     for width in (720,779,780,781,840,980,1080):
-        w.resize(width,880); h.wait(400)
-        h.js('document.querySelector(".content").scrollTop=0; 1')
-        stats = h.jsj('''(() => { const svg=document.querySelector('#rp-poster svg'), box=svg.getBoundingClientRect();
-          const texts=[...svg.querySelectorAll('text')];
-          return {width:innerWidth,scroll:document.querySelector('.content').scrollWidth,
-            client:document.querySelector('.content').clientWidth, svgWidth:box.width,
-            minText:Math.min(...texts.map(t=>Number(t.getAttribute('font-size'))*t.getScreenCTM().a)),
-            outOfBounds:texts.filter(t=>{const b=t.getBBox();return b.x < -1 || b.x+b.width>1081;}).map(t=>t.textContent)};
+        w.resize(width,880); h.wait(350)
+        stats = h.jsj('''(() => {
+          const c = document.querySelector('.content');
+          const p = document.querySelector('#lv-pitch').getBoundingClientRect();
+          const s = document.querySelector('#lv-spec').getBoundingClientRect();
+          return {
+            width: innerWidth,
+            scrollW: c.scrollWidth, clientW: c.clientWidth,
+            scrollH: c.scrollHeight, clientH: c.clientHeight,
+            noInlinePoster: !document.querySelector('#rp-poster'),
+            pitchW: Math.round(p.width), pitchH: Math.round(p.height),
+            specW: Math.round(s.width), specH: Math.round(s.height),
+          };
         })()''')
-        assert stats['scroll'] <= stats['client']+1,stats
-        assert stats['minText'] >= 8,stats
-        assert not stats['outOfBounds'],stats
+        assert stats['noInlinePoster'], stats
+        assert stats['scrollW'] <= stats['clientW']+1, stats
+        assert stats['scrollH'] <= stats['clientH']+1, stats
+        assert stats['pitchW'] >= 300 and stats['pitchH'] >= 120, stats
+        assert stats['specW'] >= 200 and stats['specH'] >= 80, stats
         checks['windows'][str(width)] = stats
-        h.shot(f'w{width}-report-top')
-        h.js('document.querySelector(".content").scrollTop=700; 1'); h.wait(150)
-        h.shot(f'w{width}-report-bottom')
+        h.shot(f'w{width}-live-monitor')
     w.resize(1080,880); h.wait(250)
     w.view.setZoomFactor(1.25); h.wait(300)
-    zoom = h.jsj('''(() => {const box=document.querySelector('#rp-poster');return {localScroll:box.scrollWidth,
-      localClient:box.clientWidth,pageScroll:document.querySelector('.content').scrollWidth,
-      pageClient:document.querySelector('.content').clientWidth};})()''')
-    assert zoom['pageScroll'] <= zoom['pageClient']+1,zoom
+    zoom = h.jsj('''(() => {const c=document.querySelector('.content');return {
+      pageScrollW:c.scrollWidth, pageClientW:c.clientWidth,
+      pageScrollH:c.scrollHeight, pageClientH:c.clientHeight};})()''')
+    assert zoom['pageScrollW'] <= zoom['pageClientW']+1, zoom
+    assert zoom['pageScrollH'] <= zoom['pageClientH']+1, zoom
     checks['zoom_125'] = zoom
     h.shot('zoom125-report')
     w.view.setZoomFactor(1.); h.wait(250)
-    h.js('document.querySelector(".content").scrollTop=0; 1')
-    # 实际播放器定位；随后停止，避免测试期间持续播放整首。
-    h.click('#rp-listen'); h.wait(400)
+    # 实际播放器定位并驱动实时修音监视器滚动与实时频谱刷新。
+    before_frames = h.js('window.__svLiveMonitor().framesRendered')
+    h.click('#rp-listen'); h.wait(550)
     assert w.bridge.player.playing
-    assert abs(w.bridge.player.position/sr-payload['visual']['pitch']['window']['start']) < 1
-    w.bridge.player.pause(); checks['listen'] = True
-    h.js('document.querySelector(".content").scrollTop=0; 1'); h.wait(200)
+    assert abs(w.bridge.player.position/sr-payload['visual']['pitch']['window']['start']) < 1.2
+    live_state = h.jsj('window.__svLiveMonitor()')
+    assert live_state['framesRendered'] > before_frames and live_state['specLive'] and live_state['hasPitch'], live_state
+    h.shot('live-playing-monitor')
+    w.bridge.player.pause(); h.wait(120); checks['listen'] = live_state
+    # 参数详情弹窗打开与 Esc 关闭（不退出实时分析页）
+    h.click('#rp-detail-btn'); h.wait(250)
+    assert not h.js('document.querySelector("#rp-detail-modal").hidden')
+    assert h.js('document.querySelectorAll("#rp-summary dt").length') >= 7
+    h.shot('report-detail-modal')
+    h.key(Qt.Key_Escape); h.wait(250)
+    assert h.js('document.querySelector("#rp-detail-modal").hidden')
+    assert h.js('document.querySelector("#tab-report").getAttribute("aria-pressed")') == 'true'
     # 导出异常必须如实反馈；恢复后允许重试，不显示伪造的保存成功。
     h.js('window.__originalReportPng=ShadowReport.png; ShadowReport.png=async()=>{throw new Error("test export error")}; 1')
     h.click('#rp-export'); h.until('!reportExporting',10)
@@ -130,7 +158,9 @@ def main():
     assert 'V2' in h.js("document.querySelector('#rp-title').textContent")
     checks['version_switch'] = True
     h.js('document.querySelector(".content").scrollTop=0; 1')
-    h.js('document.querySelector("#rp-listen").focus(); 1'); h.key(Qt.Key_Tab); h.wait(120)
+    h.js('document.querySelector("#rp-listen").focus(); 1'); h.key(Qt.Key_Tab); h.wait(80)
+    assert h.js('document.activeElement.id') == 'rp-detail-btn'
+    h.key(Qt.Key_Tab); h.wait(80)
     assert h.js('document.activeElement.id') == 'rp-export'
     focus = h.jsj('''(() => {const s=getComputedStyle(document.querySelector('#rp-export'));return {outline:s.outlineStyle,shadow:s.boxShadow};})()''')
     assert focus['outline'] == 'none' and 'inset' in focus['shadow'],focus

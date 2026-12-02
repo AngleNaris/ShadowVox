@@ -22,8 +22,8 @@ from .gui_bridge import AUDIO_EXTS, Bridge
 
 UI_INDEX = Path(__file__).resolve().parent/'ui'/'index.html'
 BASE = '#fffafb'
-MIN_WINDOW, DEFAULT_WINDOW = (720, 600), (900, 680)
-WINDOW_LAYOUT = 2
+MIN_WINDOW, DEFAULT_WINDOW = (720, 600), (741, 834)
+WINDOW_LAYOUT = 3
 
 
 class DropView(QWebEngineView):
@@ -200,10 +200,14 @@ def run_check(window, app, folder):
 
 
 def main(check_folder=None):
+    if sys.platform == 'win32':
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(f'AngleNaris.ShadowVox.{__version__}')
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName('ShadowVox')
     app.setApplicationVersion(__version__)
-    window = StudioWindow(); window.show()
+    app.setWindowIcon(QIcon(str(C.ROOT/'assets/shadowvox.ico')))
+    window = StudioWindow(); window.show(); window.raise_(); window.activateWindow()
     if check_folder:
         run_check(window, app, check_folder)
     return app.exec()

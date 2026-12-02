@@ -2,7 +2,7 @@
 
 本文档面向接手维护和二次开发 ShadowVox 的开发者，系统介绍项目现状、整体架构、代码目录、本地开发与调试、测试验收、单文件发布以及交接注意事项。
 
-- **当前版本**：`9.6.0`（定义于 [src/shadowvox/\_\_init\_\_.py](../src/shadowvox/__init__.py)）
+- **当前版本**：`9.7.0`（定义于 [src/shadowvox/\_\_init\_\_.py](../src/shadowvox/__init__.py)）
 - **目标平台**：Windows 10 / 11 x64（本地离线运行，不上传音频）
 - **核心技术栈**：Python 3.13、PySide6 + QtWebEngine + QWebChannel、ONNX Runtime (DirectML/CPU)、PyTorch (CPU, Whisper)、Numba、Pedalboard (VST3)、Signalsmith Stretch (C++17)、DeepFilterNet3 (Python 3.12 独立进程)、FFmpeg
 - **相关文档**：
@@ -55,6 +55,7 @@ flowchart TD
    同一个 `ShadowVox-<ver>.exe` 根据命令行参数承担 5 种角色：
    - 无参数：启动 QtWebEngine 桌面工作台。
    - `--density-worker <dir>` / `--master-worker <dir>`：内部 VST3 离线程工作进程。
+   - `--effect-worker <dir>`：在人声链中渲染用户分配的 VST3 效果，复用原生编辑器保存的状态与参数。
    - `--plugin-editor <vst3> <state> <errlog>`：独立进程打开第三方 VST3 原生编辑器并保存/恢复状态。
    - `--process <request.json>`：无界面全流程处理（供 `verify_release.py` 验收）。
    - `--gui-check <out_dir>`：原生窗口与报告导出自动验收。
@@ -94,7 +95,7 @@ flowchart TD
 | | `audio.py` | 统一 FFmpeg 音频解码、WAV 保存、RMS/峰值/包络工具 |
 | | `updates.py` | 手动检查 GitHub Releases 最新正式版 |
 | **入口与任务** | `cli.py` | CLI 入口（基础命令、`desktop`、`batch`、`check-update`） |
-| | `jobs.py` | 桌面五轴感知参数映射 (`options_from`)、版本化导出 (`_V1`, `_V2`...)、串行批处理 |
+| | `jobs.py` | 联动参数及精细调节映射 (`options_from`)、版本化导出 (`_V1`, `_V2`...)、CLI 串行批处理 |
 | | `presets.py` | 8 套独立曲风预设（抒情流行、主流流行、民谣、摇滚、R&B、中国风、舞曲、说唱） |
 | | `pipeline.py` | 6 阶段主处理流程编排 (`Options`, `run`, `validate_reference`) |
 | **干声清理与分离** | `separate.py` | 分离调度与干声分离缓存 (`isolate_dry`, `separate_song`) |
@@ -104,9 +105,9 @@ flowchart TD
 | | `vocal_gate.py` | 按原唱唱段对齐后的空档平滑静音门 |
 | **音高、节奏与对齐** | `f0.py` | FCPE 100 fps 音高提取 (ONNX + 质心解码) |
 | | `mel.py` | Slaney 梅尔滤波器组与对数幅度谱 |
-| | `lyric_anchors.py` | LRC 歌词解析 (`read_lrc`) 与本地 Whisper 离线粗锚点 |
+| | `lyric_anchors.py` | LRC 歌词解析与校验、本地 Whisper 多语种识别及保序词句锚点 |
 | | `hubert_alignment.py` | 默认中文歌声对齐引擎：Whisper 识别 + HubertFA 音素定位 + 保序匹配 + 受限变时 |
-| | `full_align.py` | 保守整句对齐框架（保护原声顺序、完整性与连续性） |
+| | `full_align.py` | 分派普通话与多语种对齐，生成保序变时及音高对应，并供草稿复用 |
 | | `rhythm.py` / `guarded_rhythm.py` | 起音级全局延迟估计与历史有限节奏对照模块 |
 | | `align.py` | 干声↔原唱时间对齐、音高映射与大音差边界处理 |
 | | `register.py` | 乐句/持续音区八度折叠、去颤音音高中心修正与 300 音分大音差保护 |
@@ -121,7 +122,7 @@ flowchart TD
 | | `mastering.py` | 固定 C+ 母带终结器（段落塑形 + ZL Limiter 0.0.1 4x 真峰值限幅 + 回读验证） |
 | | `vst_host.py` / `vst_worker.py` | 第三方 VST3 原生编辑器宿主与独立主线程离线渲染进程 |
 | **桌面 UI、试听与报告** | `gui.py` | `QMainWindow` + `DropView` (拖放拦截) + `QWebEngineView` + `QWebChannel` |
-| | `gui_bridge.py` | 前后端桥接 (`Bridge` / `Worker`)：任务、批处理、实时草稿、波形、预设、设置、导出 PNG |
+| | `gui_bridge.py` | 前后端桥接 (`Bridge` / `Worker`)：任务、实时草稿、波形、参数取值、设置、导出 PNG |
 | | `live_preview.py` | 复用已分析素材在播放位置附近快速重算局部草稿 |
 | | `player.py` / `preview.py` | 基于 `sounddevice` 的单输出流 A/B/草稿同位置切换播放器与可选等响匹配 |
 | | `reporting.py` / `report_analysis.py` | 响度/真峰值/音准/入点/频谱/声场测量，生成 JSON、桌面报告数据与离线 HTML |
@@ -250,7 +251,7 @@ QtWebEngine 不支持无头 `offscreen` 模式，以下命令需在真实 Window
 | `tools/test_full_align.py` | 顶部硬编码了本地测试音频路径 `D:\_0.Downloads\青花瓷-干声.mp3` |
 | `tools/test_portable.py` | 读取 `out/qinghua.report.json` 与 `out/desktop_preview/pink_v3`（旧版单 EXE 验收脚本，已被 `verify_release.py` 替代） |
 | `tools/test_report_gui.py` | 读取 `out/report_implementation_20261029/青花瓷_报告验证.report.json` |
-| `tools/test_vst_gui.py` | 依赖本机安装的第三方插件 `C:\Program Files\Common Files\VST3\iZotope\RX 11 De-clip.vst3` |
+| `tools/test_vst_gui.py` | 本机安装 RX 11 De-clip 时验证原生界面、状态恢复和实际音频渲染。 |
 | `tools/test_report_svg.js` | Node.js SVG 报告单元测试（可选） |
 
 ---
@@ -287,9 +288,9 @@ QtWebEngine 不支持无头 `offscreen` 模式，以下命令需在真实 Window
 
 ```powershell
 .venv\Scripts\python.exe tools/verify_release.py `
-  --exe dist\ShadowVox-9.6.0.exe `
+  --exe dist\ShadowVox-9.7.0.exe `
   --request path\to\request.json `
-  --out out\releases\9.6.0\verification
+  --out out\releases\9.7.0\verification
 ```
 
 `verify_release.py` 会在**精简 PATH、隔离 `%LOCALAPPDATA%`、禁用外网 (`SHADOWVOX_OFFLINE_TEST=1`)** 下完成：
@@ -300,7 +301,7 @@ QtWebEngine 不支持无头 `offscreen` 模式，以下命令需在真实 Window
 ### 4. `ShadowVox.spec` 关键打包坑点备忘
 
 - **DLL 污染防护**：构建机 PATH 中的 Poppler / libheif / 其他工具常携带旧版 `msvcp140*.dll`、`vcruntime140*.dll` 或不兼容的 `icu*.dll`、`ucrtbase.dll`，会导致目标机 `QtCore` 导入失败。`ShadowVox.spec` 已主动收敛构建 `PATH`、统一替换为 PySide6 随包 VC 运行库，并剔除系统级 ICU/UCRT/api-ms-win DLL。**切勿随意删除这些过滤逻辑**，且每次调整 spec 后必须在干净 PATH 下做原生 GUI 验收。
-- **单文件体积**：完整包约 1.1 GB（主要来自 `hubertfa` 415 MB + `whisper-base` 138 MB + PyTorch CPU + QtWebEngine Chromium + 其余 ONNX 模型）。发布 GitHub Release 时通常用 7-Zip 分卷（如 `7z a -v350m ShadowVox-9.6.0.7z ShadowVox-9.6.0.exe`）并附带 `.sha256`。
+- **单文件体积**：完整包约 1.1 GB（主要来自 `hubertfa` 415 MB + `whisper-base` 138 MB + PyTorch CPU + QtWebEngine Chromium + 其余 ONNX 模型）。发布 GitHub Release 时通常用 7-Zip 分卷（如 `7z a -v300m ShadowVox-9.7.0.7z ShadowVox-9.7.0.exe`）并附带 `.sha256`。
 
 ---
 

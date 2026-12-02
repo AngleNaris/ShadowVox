@@ -60,11 +60,28 @@ def pitch_result(before, after, reference):
     def curve(values):
         return _numbers(np.where(valid, values[indices], np.nan))
     b, a = np.abs(bd[common]), np.abs(ad[common])
+    # 全曲 25Hz (40ms) 序列供桌面分析页随播放实时滚动显示音准修正轨迹。
+    step = max(1, round(C.F0_FRAME_RATE / 25))
+    s_idx = np.arange(0, n, step)
+    oct_shift = 1200. * round(float(np.median(bc[with_reference] - rc[with_reference])) / 1200.) if np.any(with_reference) else 0.
+    after_with_ref = (after[s_idx] > 0) & (reference[s_idx] > 0)
+    ref_folded = rc[s_idx] + np.where(
+        with_reference[s_idx],
+        1200. * np.rint((bc[s_idx] - rc[s_idx]) / 1200.),
+        np.where(after_with_ref, 1200. * np.rint((ac[s_idx] - rc[s_idx]) / 1200.), oct_shift),
+    )
+    series = {
+        'dt': round(step / C.F0_FRAME_RATE, 4),
+        'reference': _numbers(np.where(reference[s_idx] > 0, ref_folded / 100., np.nan), 2),
+        'before': _numbers(np.where(before[s_idx] > 0, bc[s_idx] / 100., np.nan), 2),
+        'after': _numbers(np.where(after[s_idx] > 0, ac[s_idx] / 100., np.nan), 2),
+    }
     return {'available': True, 'common_frames': int(np.sum(common)), 'coverage': coverage,
             'before_median': round(float(np.median(b)), 1), 'after_median': round(float(np.median(a)), 1),
             'before_p90': round(float(np.percentile(b, 90)), 1),
             'after_p90': round(float(np.percentile(a, 90)), 1),
             'metric': 'octave_folded_cents_on_common_frames',
+            'series': series,
             'window': {'start': start/C.F0_FRAME_RATE, 'end': end/C.F0_FRAME_RATE,
                 'times': _numbers(indices/C.F0_FRAME_RATE, 2),
                 'reference': curve(target/100), 'before': curve((target+bd)/100),

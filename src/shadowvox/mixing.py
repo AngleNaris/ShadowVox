@@ -22,6 +22,55 @@ MID_DUCK_BAND_HZ = (250, 4000)
 MID_DUCK_MAX_DB = 2.5 * .85
 MIX_PRESET = "single_vocal_midrange_duck"
 WORKING_ACTIVE_RMS = 10 ** (-18.0 / 20.0)
+VOCAL_EQ_BANDS = (
+    ("low", "低频", 160.0, "low_shelf", 0.7),
+    ("low_mid", "质感", 350.0, "bell", 0.9),
+    ("mid", "中频", 1200.0, "bell", 1.0),
+    ("presence", "清晰", 3200.0, "bell", 0.9),
+    ("air", "空气", 8500.0, "high_shelf", 0.7),
+)
+VOCAL_EQ_MAX_DB = 6.0
+
+
+def normalize_vocal_eq(raw):
+    """校验并规整五段自定义人声 EQ（-6..+6 dB）；全零时返回 None，保持默认链路零开销。"""
+    if not isinstance(raw, dict):
+        return None
+    cleaned = {}
+    active = False
+    for key, *_ in VOCAL_EQ_BANDS:
+        try:
+            val = float(raw.get(key, 0.0))
+        except (TypeError, ValueError):
+            val = 0.0
+        if not np.isfinite(val):
+            val = 0.0
+        val = round(float(np.clip(val, -VOCAL_EQ_MAX_DB, VOCAL_EQ_MAX_DB)), 2)
+        cleaned[key] = val
+        if abs(val) >= 0.05:
+            active = True
+    return cleaned if active else None
+
+
+def apply_vocal_eq(x, sr, vocal_eq):
+    """施加用户自定义的五段人声 EQ（160Hz 低架、350Hz/1.2k/3.2k 钟形、8.5k 高架）。"""
+    eq = normalize_vocal_eq(vocal_eq)
+    if not eq or not len(x):
+        return np.asarray(x, dtype=np.float32), None
+    y = np.asarray(x, dtype=np.float32)
+    for key, _, freq, kind, q in VOCAL_EQ_BANDS:
+        gain_db = eq[key]
+        if abs(gain_db) < 0.05:
+            continue
+        if kind == "low_shelf":
+            y = LowShelfFilter(cutoff_frequency_hz=freq, gain_db=gain_db, q=q)(y[None, :], sr)[0]
+        elif kind == "high_shelf":
+            y = HighShelfFilter(cutoff_frequency_hz=freq, gain_db=gain_db, q=q)(y[None, :], sr)[0]
+        else:
+            y = bell(y, sr, freq, gain_db, q)
+    return y.astype(np.float32), eq
+
+
 DIAG_BANDS = (
     ("low", 100.0, 260.0),
     ("mud", 260.0, 520.0),
@@ -441,7 +490,8 @@ def early_reflections(x, sr):
 
 
 def _vocal_tail(y, sr, target, eq, deessing, harmonics, smile, profile=None, *,
-                target_k=None, deess_default_max_db=6.5, harmonics_low_hz=100.):
+                target_k=None, deess_default_max_db=6.5, harmonics_low_hz=100.,
+                deess_effect=None, checkpoint=None):
     profile = profile or {}
     low_hz = float(profile.get('low_shelf_hz', 160. + 40. * smile))
     high_hz = float(min(profile.get('high_shelf_hz', 8000. - 1000. * smile), sr * .45))
@@ -460,14 +510,22 @@ def _vocal_tail(y, sr, target, eq, deessing, harmonics, smile, profile=None, *,
         y = warm_harmonics(y,sr,harmonics,low_hz=harmonics_low_hz)
     # 微笑高架提升齿音频段时，同步放开去齿音补偿，避免高频发刺。
     deess_eff = deessing * (1. + .35 * smile) if deessing else 0.
-    y, reduction = deess(
-        y, sr, deess_eff,
-        low_hz=float(profile.get('deess_low_hz', 4800.)),
-        high_hz=float(profile.get('deess_high_hz', 10000.)),
-        max_reduction_db=float(profile.get('deess_max_db', deess_default_max_db)),
-    )
+    plugin = None
+    if deess_effect is None:
+        y, reduction = deess(
+            y, sr, deess_eff,
+            low_hz=float(profile.get('deess_low_hz', 4800.)),
+            high_hz=float(profile.get('deess_high_hz', 10000.)),
+            max_reduction_db=float(profile.get('deess_max_db', deess_default_max_db)),
+        )
+    else:
+        from .vst_host import apply_effect
+
+        y, plugin = apply_effect('deess', y, sr, deess_effect, checkpoint=checkpoint)
+        reduction = None
     return y, {"low_shelf_hz":low_hz,"low_shelf_gain_db":low_db,
-               "high_shelf_hz":high_hz,"high_shelf_gain_db":high_db,"max_deess_db":reduction}
+               "high_shelf_hz":high_hz,"high_shelf_gain_db":high_db,"max_deess_db":reduction,
+               **({'vst3': {'deess': plugin}} if plugin else {})}
 
 
 def _fill_thin_vocal(vocal, reference, sr, amount, max_db=2.0):
@@ -487,8 +545,12 @@ def _fill_thin_vocal(vocal, reference, sr, amount, max_db=2.0):
 
 
 def _vocal_chain(vocal, sr, lowcut_hz, eq, compression, deessing, combined, harmonics=1.,
-                 profile=None, vocal_diagnosis=None, vocal_f0=None):
+                 profile=None, vocal_diagnosis=None, vocal_f0=None, vst_effects=None, checkpoint=None,
+                 vocal_eq=None):
     profile = deepcopy(profile) if profile else {}
+    effects = vst_effects or {}
+    user_eq = normalize_vocal_eq(vocal_eq)
+    low_boost_intent = float(user_eq['low']) if user_eq and user_eq['low'] > 0 else 0.0
     adaptive_eq = bool(profile.get('adaptive_eq', False))
     smile = float(np.clip(eq-1.,0.,1.))
     eq_base = min(eq,1.)
@@ -500,6 +562,9 @@ def _vocal_chain(vocal, sr, lowcut_hz, eq, compression, deessing, combined, harm
     work = (vocal * cal).astype(np.float32)
     target = audio.rms(work)
     eff_lowcut = lowcut_hz
+    if low_boost_intent > 0 and eff_lowcut:
+        # 用户主动提升人声低频时自动放松高通截止点，避免低切把人声胸腔质感削薄。
+        eff_lowcut = min(eff_lowcut, max(38.0, 68.0 - 4.5 * low_boost_intent))
     hp_order = 2
     y = (sosfilt(butter(hp_order,eff_lowcut,btype="highpass",fs=sr,output="sos"),work)
          if eff_lowcut else work.copy())
@@ -510,7 +575,7 @@ def _vocal_chain(vocal, sr, lowcut_hz, eq, compression, deessing, combined, harm
     if adaptive_eq:
         if diag is None:
             diag = diagnose_vocal_spectrum(y, sr, f0=vocal_f0)
-        if diag and eff_lowcut:
+        if diag and eff_lowcut and low_boost_intent <= 0:
             f0_p10 = diag.get('f0_p10_hz')
             sub_db = float(diag.get('sub_db', -40.0))
             if diag.get('is_low_male') and eff_lowcut > 68.0:
@@ -536,6 +601,10 @@ def _vocal_chain(vocal, sr, lowcut_hz, eq, compression, deessing, combined, harm
                         diag = diagnose_vocal_spectrum(y, sr, f0=vocal_f0) or diag
         if diag and eq_base > 0:
             plan = plan_adaptive_eq(diag)
+            if low_boost_intent > 0 and plan:
+                plan['adaptive_bells'] = [b for b in plan['adaptive_bells'] if b[3] != 'de_boom']
+                plan['low_boost_scale'] = max(float(plan.get('low_boost_scale', 1.0)), 1.0)
+                plan['body_fill_scale'] = max(float(plan.get('body_fill_scale', 1.0)), 1.0)
         target_k = k_active_rms(y, sr)
         if plan:
             for freq, gain_db, q, _ in plan['adaptive_bells']:
@@ -577,19 +646,26 @@ def _vocal_chain(vocal, sr, lowcut_hz, eq, compression, deessing, combined, harm
         for freq, gain_db, q in pre_bands:
             y = bell(y, sr, freq, gain_db * scale_eq, q)
     leveler_stats = {"applied": False, "max_boost_db": 0.0, "max_cut_db": 0.0}
-    if adaptive_eq and combined and compression > 0:
-        y, leveler_stats = level_vocal(y, sr, compression)
-        if target_k is not None:
-            y = match_k_rms(y, target_k, sr, max_gain_db=6.0)
-    peak_reduction, peak_threshold = 0., None
-    if combined:
-        y, peak_reduction, peak_threshold = peak_compress(y,sr,compression)
-    y, max_reduction = compress(
-        y, sr, compression,
-        threshold_db=float(profile.get('comp_threshold_db', -22.)),
-        ratio=float(profile.get('comp_ratio', 3.)),
-        max_reduction_db=float(profile.get('comp_max_reduction_db', 6.)),
-    )
+    compression_plugin = None
+    if 'compression' in effects:
+        from .vst_host import apply_effect
+
+        y, compression_plugin = apply_effect('compression', y, sr, effects['compression'], checkpoint=checkpoint)
+        max_reduction = peak_reduction = peak_threshold = None
+    else:
+        if adaptive_eq and combined and compression > 0:
+            y, leveler_stats = level_vocal(y, sr, compression)
+            if target_k is not None:
+                y = match_k_rms(y, target_k, sr, max_gain_db=6.0)
+        peak_reduction, peak_threshold = 0., None
+        if combined:
+            y, peak_reduction, peak_threshold = peak_compress(y,sr,compression)
+        y, max_reduction = compress(
+            y, sr, compression,
+            threshold_db=float(profile.get('comp_threshold_db', -22.)),
+            ratio=float(profile.get('comp_ratio', 3.)),
+            max_reduction_db=float(profile.get('comp_max_reduction_db', 6.)),
+        )
     post_bands = profile.get('post_eq_bands', ((180., 1.5, .8), (2800., 1.2, .8), (260., 1.0, .8), (500., .65, .8)))
     if eq_base or 'post_eq_bands' in profile:
         scale_eq = 1.0 if 'post_eq_bands' in profile else eq_base
@@ -603,31 +679,47 @@ def _vocal_chain(vocal, sr, lowcut_hz, eq, compression, deessing, combined, harm
     deess_cap = 7.5 if adaptive_eq else 6.5
     harm_low = max(100.0, float(eff_lowcut) * 1.15) if (adaptive_eq and eff_lowcut) else 100.0
     result, stats = _vocal_tail(y, sr, target, eq_base, deessing, harmonics, smile, profile=profile,
-                                target_k=target_k, deess_default_max_db=deess_cap, harmonics_low_hz=harm_low)
+                                target_k=target_k, deess_default_max_db=deess_cap, harmonics_low_hz=harm_low,
+                                deess_effect=effects.get('deess'), checkpoint=checkpoint)
+    if compression_plugin:
+        stats.setdefault('vst3', {})['compression'] = compression_plugin
     body_db = float(profile.get('dynamic_body_max_db', 2.0 * smile))
     if body_db > 1e-4:
         if adaptive_eq:
             result = _fill_thin_vocal(result, result, sr, 1.0, max_db=body_db)
         else:
-            reference, _ = _vocal_tail(y, sr, target, eq_base, deessing, harmonics, 0., profile=profile)
+            reference, _ = _vocal_tail(y, sr, target, eq_base, 0. if 'deess' in effects else deessing,
+                                       harmonics, 0., profile=profile)
             result = _fill_thin_vocal(result, reference, sr, 1.0 if 'dynamic_body_max_db' in profile else smile,
                                       max_db=body_db if 'dynamic_body_max_db' in profile else 2.0)
+    # 施加用户自定义五段人声 EQ，并做温和响度补偿以保留直观音色变化且避免削波。
+    if user_eq:
+        pre_k = k_active_rms(result, sr)
+        result, _ = apply_vocal_eq(result, sr, user_eq)
+        post_k = k_active_rms(result, sr)
+        if pre_k > 1e-9 and post_k > 1e-9:
+            # 补偿 65% 的感知响度变化，既保持明显音色塑形又不破坏人声与伴奏平衡。
+            comp_db = float(np.clip(20.0 * np.log10(pre_k / post_k) * 0.65, -3.5, 3.5))
+            result = (result * (10.0 ** (comp_db / 20.0))).astype(np.float32)
     # 还原至原始电平域（自适应模式保持 K 计权感知响度，避免低频增减拖累人声清晰度）
     result = (result / cal).astype(np.float32)
-    if adaptive_eq:
-        orig_k = k_active_rms(vocal, sr)
-        if orig_k > 1e-9:
-            result = match_k_rms(result, orig_k, sr, max_gain_db=6.0)
+    if not user_eq:
+        if adaptive_eq:
+            orig_k = k_active_rms(vocal, sr)
+            if orig_k > 1e-9:
+                result = match_k_rms(result, orig_k, sr, max_gain_db=6.0)
+            elif orig_rms > 1e-9:
+                result = audio.match_rms(result, orig_rms, max_gain_db=6).astype(np.float32)
         elif orig_rms > 1e-9:
             result = audio.match_rms(result, orig_rms, max_gain_db=6).astype(np.float32)
-    elif orig_rms > 1e-9:
-        result = audio.match_rms(result, orig_rms, max_gain_db=6).astype(np.float32)
     eq_report = [[float(f), float(g * (1.0 if 'pre_eq_bands' in profile else eq_base))] for f, g, _ in pre_bands]
     eq_report += [[float(f), float(g * (1.0 if 'post_eq_bands' in profile else eq_base))] for f, g, _ in post_bands]
     out_stats = {**stats, "eq_bands": eq_report, "smile_amount":smile, "dynamic_body_max_db":body_db,
                  "max_compression_db":max_reduction,
                  "peak_compression_db":peak_reduction,"peak_threshold_dbfs":peak_threshold,
                  "effective_lowcut_hz":float(eff_lowcut),"highpass_order":hp_order}
+    if user_eq:
+        out_stats["user_vocal_eq"] = user_eq
     if adaptive_eq:
         out_stats["vocal_diagnosis"] = diag
         out_stats["adaptive_eq"] = plan
@@ -757,7 +849,8 @@ def _reverb_duck_gains(signal, sr, duck_db, attack_s=.010, release_s=.14, short_
 def enhance(vocal, accompaniment, sr, space=1., lowcut_hz=75., eq=1., compression=1.,
             deessing=1., reverb=1., delay_amount=1., duck=1., reference_vocal=None,
             vocal_gain_db=0., gain_db=None, capture=None, harmonics=1., capture_vocal_mix=False,
-            profile=None, vocal_diagnosis=None, vocal_f0=None):
+            profile=None, vocal_diagnosis=None, vocal_f0=None, vst_effects=None, checkpoint=None,
+            vocal_eq=None):
     """人声音色、慢速比例、空间及伴奏避让，输出母带前的立体声。"""
     profile = profile or {}
     adaptive_eq = bool(profile.get('adaptive_eq', False))
@@ -767,13 +860,15 @@ def enhance(vocal, accompaniment, sr, space=1., lowcut_hz=75., eq=1., compressio
     fader = float(10 ** (vocal_gain_db / 20.0))
     base_vocal = (vocal / fader).astype(np.float32) if abs(vocal_gain_db) > 1e-6 else vocal
     y, vocal_stats = _vocal_chain(base_vocal, sr, lowcut_hz, eq, compression, deessing, True, harmonics,
-                                  profile=profile, vocal_diagnosis=vocal_diagnosis, vocal_f0=vocal_f0)
+                                  profile=profile, vocal_diagnosis=vocal_diagnosis, vocal_f0=vocal_f0,
+                                  vst_effects=vst_effects, checkpoint=checkpoint, vocal_eq=vocal_eq)
+    plugins = vocal_stats.get('vst3', {})
     diag = vocal_stats.get('vocal_diagnosis')
     if capture is not None and diag is not None:
         capture['vocal_diagnosis'] = diag
     balance_stats = {"reference_used":False}
     if reference_vocal is not None and gain_db is None:
-        if adaptive_eq:
+        if adaptive_eq or plugins:
             analysis_y = y
         else:
             analysis_y, _ = _vocal_chain(base_vocal, sr, lowcut_hz, min(eq, 1.), compression, deessing, False, profile=profile)
@@ -860,11 +955,12 @@ def enhance(vocal, accompaniment, sr, space=1., lowcut_hz=75., eq=1., compressio
         }
     )
     return mixed.astype(np.float32), {"enabled":True,"highpass_hz":vocal_stats["effective_lowcut_hz"],
-          "compression_threshold_dbfs":float(profile.get('comp_threshold_db', -22)),
-          "compression_ratio":float(profile.get('comp_ratio', 3.)), **vocal_stats,
-          "eq_amount":eq,"compression_amount":compression,"deess_amount":deessing,"harmonics_amount":harmonics,
+          "compression_threshold_dbfs":None if 'compression' in plugins else float(profile.get('comp_threshold_db', -22)),
+          "compression_ratio":None if 'compression' in plugins else float(profile.get('comp_ratio', 3.)), **vocal_stats,
+          "eq_amount":eq,"compression_amount":None if 'compression' in plugins else compression,
+          "deess_amount":None if 'deess' in plugins else deessing,"harmonics_amount":harmonics,
           "reverb_amount":reverb,"delay_amount":delay_amount,"duck_amount":duck,
-          "deess_position":"after_eq","deess_strength":.65*deessing,
+          "deess_position":"after_eq","deess_strength":None if 'deess' in plugins else .65*deessing,
           "harmonics_oversampling":4,"reverb_engine":"Freeverb","reverb_room_size":room_size,
           "reverb_predelay_ms":room_predelay,"reverb_wet":.102*space*long_send,
           "reverb_return_adjustment_db":LONG_ROOM_RETURN_DB,"reverb_tail_boost_db":3.,

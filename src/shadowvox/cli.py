@@ -5,12 +5,19 @@ import sys
 from pathlib import Path
 
 from . import AUTHOR, __version__
+from .config import ALIGNMENT_LANGUAGES
 from .pipeline import Options, run, validate_reference
 
 
 def add_stem_arguments(parser):
     parser.add_argument('--reference-vocal', help='已分离的原唱人声（与 --instrumental 同用）')
     parser.add_argument('--instrumental', help='同一时间轴上的伴奏（与 --reference-vocal 同用）')
+
+
+def add_lyrics_arguments(parser):
+    parser.add_argument('--alignment-language', choices=ALIGNMENT_LANGUAGES, default='auto',
+                        help='演唱语种：auto 自动识别（默认，含混合歌词），zh 普通话，en 英语，ja 日语，ko 韩语')
+    parser.add_argument('--lyrics', type=Path, help='对应原曲版本的可选 LRC 歌词')
 
 
 def main(argv=None):
@@ -26,6 +33,7 @@ def main(argv=None):
     ap.add_argument("dry", help="干声文件（wav/mp3/flac…）")
     ap.add_argument("song", nargs='?', help="原曲成品（含伴奏与人声）")
     add_stem_arguments(ap)
+    add_lyrics_arguments(ap)
     ap.add_argument("-o", "--out", help="输出成品路径（默认 out/<干声名>_autotuned.wav）")
     ap.add_argument("--strength", type=float, default=0.85,
                     help="修正力度 0~1，默认 0.85")
@@ -41,7 +49,7 @@ def main(argv=None):
                     help="八度策略：auto=干声在自己音区修正（默认）；"
                          "match=整体搬到原唱音区，适合低/高八度跟唱")
     ap.add_argument("--no-rhythm", action="store_true",
-                    help="关闭入点级节奏对齐（默认开启：按原唱入点对齐，只修入点）")
+                    help="关闭节奏对齐（register 模式仍可根据唱词匹配音高）")
     ap.add_argument("--rhythm-rate", type=float, default=0.10,
                     help="节奏对齐的局部时间伸缩上限，默认 0.10（10%%）。"
                          "调大跟得更紧但更容易听出拉伸，调小更自然但修得少")
@@ -82,10 +90,11 @@ def main(argv=None):
         denoise=not a.no_denoise,
         dry_has_backing=a.dry_has_backing,
         mute_reference_gaps=a.mute_reference_gaps,
+        alignment_language=a.alignment_language,
     )
     try:
         report = run(a.dry, a.song, a.out, a.work, opts, log=log,
-                     reference_vocal=a.reference_vocal, instrumental=a.instrumental)
+                     reference_vocal=a.reference_vocal, instrumental=a.instrumental, lyrics_path=a.lyrics)
     except Exception as e:
         print(f"失败: {e}", file=sys.stderr)
         return 1
@@ -97,7 +106,10 @@ def main(argv=None):
         print(f"  浊音占比 干声 {report['dry_voiced_ratio']:.1%} / 原唱 {report['ref_voiced_ratio']:.1%}")
         print(f"  整体偏移 {al.get('offset_seconds', 0):+.2f}s（已自动对齐）")
         rh = report.get("rhythm") or {}
-        if rh.get("applied"):
+        if rh.get('language'):
+            from .reporting import alignment_summary
+            print(f'  歌声对齐 {alignment_summary(rh)}')
+        elif rh.get("applied") and 'onset_pairs' in rh:
             print(f"  节奏对齐 入点 {rh['onset_pairs']} 个，原入点偏差 "
                   f"P50={rh['onset_dev_p50_ms']:.0f}ms / P90={rh['onset_dev_p90_ms']:.0f}ms"
                   f"（限速 {rh['max_rate']:.0%}）")
@@ -127,12 +139,12 @@ def desktop_cli(argv):
     if mode == 'desktop':
         ap.add_argument('dry', help='演唱干音')
         ap.add_argument('song', nargs='?', help='含原唱和伴奏的原曲')
-        ap.add_argument('--lyrics', type=Path, help='对应原曲版本的可选 LRC 歌词')
     else:
         ap.add_argument('dry', nargs='*', help='共用参考音频的多个干音')
         ap.add_argument('--song', help='为多个干音指定同一首原曲')
         ap.add_argument('--manifest', type=Path, help='JSON 任务数组，每条包含 dry，以及 song 或 reference_vocal 和 instrumental')
     add_stem_arguments(ap)
+    add_lyrics_arguments(ap)
     ap.add_argument('-o', '--output-dir', required=True, type=Path, help='版本化 WAV 和报告的输出目录')
     ap.add_argument('--work', help='工作目录（分离缓存）')
     ap.add_argument('--quiet', action='store_true', help='省略处理进度')
@@ -152,7 +164,7 @@ def desktop_cli(argv):
     params = {key: getattr(a, key) for key in DEFAULT_PARAMS}
     if a.genre:
         params['genre_preset'] = a.genre
-    if mode == 'desktop' and a.lyrics:
+    if a.lyrics:
         params['lyrics_path'] = a.lyrics
     reference_keys = ('song', 'reference_vocal', 'instrumental')
     reference = {key: getattr(a, key) for key in reference_keys if getattr(a, key) is not None}
@@ -166,12 +178,15 @@ def desktop_cli(argv):
             for item in items:
                 if not isinstance(item, dict) or 'dry' not in item:
                     raise ValueError('每条任务需要 dry 路径和参考音频')
-                paths = [key for key in ('dry', *reference_keys) if key in item]
+                paths = [key for key in ('dry', *reference_keys, 'lyrics_path') if key in item]
                 if any(not isinstance(item[key], str) or not item[key] for key in paths):
-                    raise ValueError('音频路径必须是非空字符串')
+                    raise ValueError('音频及 LRC 路径必须是非空字符串')
                 validate_reference(*(item.get(key) for key in reference_keys))
                 if 'dry_has_backing' in item and not isinstance(item['dry_has_backing'], bool):
                     raise ValueError('dry_has_backing 必须是布尔值')
+                language = item.get('alignment_language', a.alignment_language)
+                if not isinstance(language, str) or language not in ALIGNMENT_LANGUAGES:
+                    raise ValueError(f'不支持的歌声语种：{language}')
                 for key in paths:
                     item[key] = str(a.manifest.resolve().parent/item[key])
         except (OSError, ValueError) as exc:

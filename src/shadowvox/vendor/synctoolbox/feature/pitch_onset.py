@@ -114,7 +114,7 @@ def audio_to_pitch_onset_features(f_audio: np.ndarray,
     for midi_pitch in range(midi_min, midi_max + 1):
         if verbose and midi_pitch % 10 == 0:
             print(midi_pitch, end="")
-        else:
+        elif verbose:
             print(".", end="")
         index = get_fs_index(midi_pitch)
 

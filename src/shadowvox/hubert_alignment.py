@@ -74,21 +74,47 @@ def _text(model, wave, sr, prompt=None):
         kwargs['initial_prompt'] = prompt
     result = model.transcribe(x, **kwargs)
     # 歌声的整窗 no_speech_prob 可偏高；已有可靠识别结果时不能据此删掉整句。
-    return ''.join(s['text'] for s in result['segments']
-                   if s.get('avg_logprob', 0) >= -1. and s.get('compression_ratio', 0) <= 2.4)
+    # 重复副歌（如连续叠句）压缩比常略高于 2.4，若对数概率可靠且含足够不同汉字则保留。
+    kept = []
+    for s in result['segments']:
+        lp = s.get('avg_logprob', 0)
+        if lp < -1.:
+            continue
+        cr = s.get('compression_ratio', 0)
+        if cr > 2.4:
+            han = {c for c in s.get('text', '') if _is_han(c)}
+            if not (cr <= 3.6 and lp >= -.85 and len(han) >= 4):
+                continue
+        kept.append(s['text'])
+    return ''.join(kept)
 
 
 def _windows(dry_active, ref_active, duration):
     count = len(dry_active)
     ref_active = np.pad(ref_active[:count], (0, max(0, count-len(ref_active))))
-    pauses = [(a+b)/20. for a,b in runs(~(dry_active | ref_active)) if b-a >= 2]
-    start = 0.
-    while duration-start > 18.:
-        candidates = [t for t in pauses if start+8 <= t <= start+18]
-        end = min(candidates, key=lambda t: abs(t-start-14)) if candidates else start+14
-        yield start, end
-        start = end
-    yield start, duration
+    both = dry_active | ref_active
+    # 跳过 >=2.5s 的纯前奏/间奏静音，避免长静音压低 Whisper 识别置信度导致首句或间奏后首句漏识。
+    silent = [(a / 10., b / 10.) for a, b in runs(~both) if b - a >= 25]
+    regions = []
+    pos = 0.
+    for s_lo, s_hi in silent:
+        if s_lo > pos + .4:
+            regions.append((max(0., pos - .5), min(duration, s_lo + .5)))
+        pos = s_hi
+    if duration > pos + .4:
+        regions.append((max(0., pos - .5), duration))
+    if not regions:
+        regions = [(0., duration)]
+    pauses = [(a+b)/20. for a,b in runs(~both) if b-a >= 2]
+    for r_start, r_end in regions:
+        start = r_start
+        while r_end - start > 18.:
+            candidates = [t for t in pauses if start+8 <= t <= start+18]
+            end = min(candidates, key=lambda t: abs(t-start-14)) if candidates else start+14
+            yield start, end
+            start = end
+        if r_end - start >= .5:
+            yield start, r_end
 
 
 def word_groups(left, right, offset=0., scale=1.0):
@@ -102,7 +128,8 @@ def word_groups(left, right, offset=0., scale=1.0):
     ia,ib = _match(a,b,a,b,ta_ref,tb,offset)
     groups, current = [], []
     for i,j in zip(ia,ib):
-        if abs(tb[j]-ta_ref[i]-offset) > WORD_WINDOW:
+        if (abs(tb[j]-ta_ref[i]-offset) > WORD_WINDOW
+                or abs(right[j]['final_start']-(scale*left[i]['final_start']+offset)) > WORD_WINDOW):
             if current: groups.append(current)
             current = []
             continue
@@ -154,6 +181,37 @@ def anchors_for_words(words):
     return anchors, trusted
 
 
+def _prune_outlier_words(words, offset=0., scale=1.0):
+    """剔除词组内与紧邻字偏移突跳的孤立误对齐字，防止单个坏锚点引发剧烈拉扯或错音映射。"""
+    if len(words) < 4:
+        return list(words)
+    times = np.array([a['final_start'] for a, _ in words], dtype=np.float64)
+    deltas = np.array([b['final_start'] - (scale * a['final_start'] + offset) for a, b in words], dtype=np.float64)
+    kept = []
+    for i, pair in enumerate(words):
+        if pair[0].get('acoustic_onset'):
+            kept.append(pair)
+            continue
+        # 若与紧邻同句字偏移一致（<=90ms），属于连贯乐句偏移而非孤立坏点，必须保留。
+        adj_diffs = []
+        if i > 0 and times[i] - times[i - 1] <= 1.2:
+            adj_diffs.append(abs(deltas[i] - deltas[i - 1]))
+        if i + 1 < len(words) and times[i + 1] - times[i] <= 1.2:
+            adj_diffs.append(abs(deltas[i] - deltas[i + 1]))
+        if adj_diffs and min(adj_diffs) <= .09:
+            kept.append(pair)
+            continue
+        nbr_idx = [j for j in range(len(words)) if j != i and abs(times[j] - times[i]) <= 2.2]
+        if len(nbr_idx) < 2:
+            nbr_idx = sorted((j for j in range(len(words)) if j != i), key=lambda j: abs(times[j] - times[i]))[:3]
+        nbr_med = float(np.median(deltas[nbr_idx]))
+        limit = .11 if 0 < i < len(words) - 1 else .13
+        if abs(deltas[i] - nbr_med) > limit:
+            continue
+        kept.append(pair)
+    return kept
+
+
 def fit(source, reference, strength=1., max_rate=.10, base_scale=1.0):
     """整段一次拟合；固定首尾，最多 150ms 位移，叠加全局速度比后总伸缩率不超上限。"""
     rate = float(np.clip(max_rate, 0, .5))
@@ -166,8 +224,37 @@ def fit(source, reference, strength=1., max_rate=.10, base_scale=1.0):
     ceiling = np.minimum(MAX_LOCAL_SHIFT, edge_rate*np.minimum(source-source[0], source[-1]-source))
     ds = np.diff(source)
     proposal = reference-source
-    result = minimize(lambda d: float(np.sum((d-proposal)**2)), np.zeros(len(source)),
-        jac=lambda d: 2*(d-proposal), method='SLSQP', bounds=list(zip(-ceiling,ceiling)),
+    # 速度平滑 + 句内速率变化（曲率）惩罚：抑制短音节边界抖动引发的 ±19% 锯齿反转，
+    # 同时不压制首尾 0.6s 缓冲段的自然切入/切出斜坡，保留真实乐句起音贴合。
+    inv_ds = 1.0 / np.maximum(ds, 0.04)
+    smooth_w = 0.015
+    curv_w = 0.06
+
+    def obj(d):
+        dd = np.diff(d)
+        r = dd * inv_ds
+        dr = np.diff(r[1:-1]) if len(r) > 3 else np.zeros(0)
+        return float(np.sum((d - proposal) ** 2) + smooth_w * np.sum(inv_ds * dd * dd) + curv_w * np.sum(dr * dr))
+
+    def jac(d):
+        g = 2.0 * (d - proposal)
+        dd = np.diff(d)
+        wdd = 2.0 * smooth_w * inv_ds * dd
+        g[:-1] -= wdd
+        g[1:] += wdd
+        if len(dd) > 3:
+            r = dd * inv_ds
+            dr = np.diff(r[1:-1])
+            gr = np.zeros_like(r)
+            gr[1:-2] -= 2.0 * curv_w * dr
+            gr[2:-1] += 2.0 * curv_w * dr
+            gdd = gr * inv_ds
+            g[:-1] -= gdd
+            g[1:] += gdd
+        return g
+
+    result = minimize(obj, np.zeros(len(source)),
+        jac=jac, method='SLSQP', bounds=list(zip(-ceiling,ceiling)),
         constraints=[LinearConstraint(np.diff(np.eye(len(source)),axis=0),-lo_r*ds,hi_r*ds)],
         options={'ftol':1e-11,'maxiter':200})
     if not result.success:
@@ -395,9 +482,14 @@ def _matched_groups(dry, reference, sr, model, aligner, voiced, ref_voiced, offs
                 for group in groups:
                     yield start,end,group
                 continue
-        rw = aligner.decode(right,sr,_text(model,right,sr),c)
-        for group in matches(dw, rw):
-            yield start,end,group
+        rw_text = _text(model, right, sr)
+        rw = aligner.decode(right, sr, rw_text, c)
+        groups = list(matches(dw, rw))
+        if not groups and len(rw) >= 4 and rw_text:
+            prompted_dw = aligner.decode(left, sr, _text(model, left, sr, prompt=rw_text[:120]), a)
+            groups = list(matches(prompted_dw, rw))
+        for group in groups:
+            yield start, end, group
 
 
 def _phrase_spans(active,duration):
@@ -648,8 +740,9 @@ def build_plan(groups, voiced, ref_voiced, duration, reference_duration, offset=
         return locate((a['final_start']+a['final_end'])/2)
 
     for start,end,group in sorted(groups, key=lambda item: item[2][0][0]['start'] if item[2] else item[0]):
-        _add_window(continuous,group,start,end,offset,scale=scale)
-        usable = [(a,b) for a,b in group if _usable_vowels(a,b)]
+        clean_group = _prune_outlier_words(group, offset=offset, scale=scale)
+        _add_window(continuous,clean_group,start,end,offset,scale=scale)
+        usable = [(a,b) for a,b in clean_group if _usable_vowels(a,b)]
         for idx_u, (a, b) in enumerate(usable):
             if a.get('acoustic_onset'):
                 continue
@@ -692,14 +785,14 @@ def build_plan(groups, voiced, ref_voiced, duration, reference_duration, offset=
 
 
 def align(dry, reference, sr, log=print, strength=1., capture=None, max_rate=.10, offset_hint=0., *, lyrics=(),
-          dry_f0=None, ref_f0=None):
+          dry_f0=None, ref_f0=None, whisper_model=None):
     import torch
     import whisper
     from .full_align import phrase_activity, render_segments
     from .rhythm import estimate_affine_alignment
     torch.set_num_threads(min(8,torch.get_num_threads()))
     log('[节奏] 加载内置中文歌词识别和歌声音素模型')
-    model = whisper.load_model(str(C.MODELS/'whisper-base.pt'),device='cpu')
+    model = whisper_model if whisper_model is not None else whisper.load_model(str(C.MODELS/'whisper-base.pt'),device='cpu')
     aligner = ChineseAligner()
     voiced, ref_voiced = phrase_activity(dry,sr), phrase_activity(reference,sr)
     duration, reference_duration = len(dry)/sr, len(reference)/sr

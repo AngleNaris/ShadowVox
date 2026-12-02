@@ -70,6 +70,35 @@ class ConservativeAlignmentTests(unittest.TestCase):
         self.assertFalse(stats['applied'])
         self.assertEqual(stats['alignment_basis'], 'preserved')
 
+    def test_multilingual_draft_and_export_share_alignment_when_rhythm_is_off(self):
+        sr = 1000
+        raw = np.random.default_rng(4).normal(0, .1, 40*sr).astype(np.float32)
+        c = np.ones((12, 2000))
+        path = grid(40.)
+        anchors = [(a, a - .25) for a in range(4, 38, 4)]
+        lrc = [(3., '기억 속의 노래')]
+        opts = Options(alignment_language='ko', rhythm=False, pitch_mode='register')
+        capture = {'options': asdict(opts), 'dry_before_denoise': raw}
+        with patch.object(fa, 'features', return_value=(c, c)), \
+             patch.object(fa, '_warping_path', return_value=(path, path - .25)), \
+             patch('shadowvox.lyric_anchors.recognize_anchors',
+                   return_value=(anchors, [{b for _, b in anchors}])) as recognize:
+            out, stats = fa.align(raw, raw, sr, log=lambda _: None, strength=0, capture=capture,
+                                  backend=opts.full_alignment_backend, language=opts.alignment_language, lyrics=lrc)
+            pieces, draft_stats, _ = PreviewCache(capture, {}).plan(opts, raw)
+        recognize.assert_called_once_with(raw, raw, sr, language='ko', lyrics=lrc)
+        self.assertEqual(stats['language'], 'ko')
+        self.assertEqual(stats['lrc_windows'], 1)
+        self.assertTrue(stats['global_offset_reliable'])
+        self.assertFalse(stats['applied'])
+        self.assertEqual(draft_stats['reference_shift_seconds'], 0.)
+        np.testing.assert_array_equal(out, raw)
+        draft, _ = fa.render_segments(raw, pieces, sr, start=5 * sr, end=15 * sr)
+        np.testing.assert_array_equal(draft, out[5 * sr:15 * sr])
+        times, valid = fa.pitch_mapping(pieces, capture['rhythm_plan'], 1000)
+        self.assertTrue(valid[500])
+        self.assertAlmostEqual(times[500], 4.75)
+
     def test_far_opening_and_tail_anchors_do_not_move_neighboring_lyrics(self):
         src = grid(40.)
         anchors = [(8., .1), (9., 1.1), (10., 2.1), (20., 20.), (23., 23.),
@@ -182,6 +211,42 @@ class ConservativeAlignmentTests(unittest.TestCase):
         np.testing.assert_array_equal(out[:sr], raw[:sr])
         np.testing.assert_array_equal(out[2*sr:], raw[2*sr:])
         self.assertGreater(np.max(abs(out[sr:2*sr]-raw[sr:2*sr])), .01)
+
+    def test_auto_language_routes_chinese_to_hubert_and_keeps_mixed_on_multilingual(self):
+        from shadowvox.lyric_anchors import detect_predominant_language
+
+        sr = 16000
+        raw = (.2 * np.sin(2 * np.pi * 220 * np.arange(40 * sr) / sr)).astype(np.float32)
+
+        class FakeModel:
+            device = 'cpu'
+            def __init__(self, seq):
+                self.seq = list(seq)
+                self.idx = 0
+            def detect_language(self, _mel):
+                probs = self.seq[min(self.idx, len(self.seq) - 1)]
+                self.idx += 1
+                return None, probs
+
+        zh_model = FakeModel([{'zh': .96, 'en': .01}, {'zh': .94, 'en': .02}, {'en': .42, 'la': .31}])
+        _, is_zh, info = detect_predominant_language(raw, raw, sr, model=zh_model)
+        self.assertTrue(is_zh, info)
+
+        mixed_model = FakeModel([{'zh': .92, 'en': .03}, {'en': .91, 'zh': .02}])
+        _, is_mixed_zh, info = detect_predominant_language(raw, raw, sr, model=mixed_model)
+        self.assertFalse(is_mixed_zh, info)
+
+        en_model = FakeModel([{'en': .95, 'zh': .01}])
+        _, is_en_zh, info = detect_predominant_language(raw, raw, sr, model=en_model)
+        self.assertFalse(is_en_zh, info)
+
+        with patch('shadowvox.lyric_anchors.detect_predominant_language',
+                   return_value=('fake_model', True, {'zh_hits': 6, 'confident': 6})), \
+             patch('shadowvox.hubert_alignment.align', return_value=(raw, {'algorithm': 'hubertfa-zh+signalsmith-v1'})) as zh_align:
+            _, stats = fa.align(raw, raw, sr, log=lambda _: None, backend='multilingual', language='auto')
+        zh_align.assert_called_once()
+        self.assertEqual(zh_align.call_args.kwargs['whisper_model'], 'fake_model')
+        self.assertEqual(stats['requested_language'], 'auto')
 
     def test_disabling_rhythm_does_not_reuse_an_old_global_move(self):
         sr = 44100

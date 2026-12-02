@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>ShadowVox</title>
-<link rel="icon" href="logo.png">
+<link rel="icon" href="logo.png?v=6">
 <script src="theme.js"></script>
 <link rel="stylesheet" href="style.css">
 <link rel="stylesheet" href="report.css">
@@ -37,7 +37,6 @@
   <symbol id="i-chart" viewBox="0 0 24 24"><path d="M4 3v17h17M8 16v-4M12 16V7M16 16v-6M20 16v-2"/></symbol>
   <symbol id="i-help" viewBox="0 0 24 24"><path d="M9 9V7.5A3 3 0 0 1 12 5a3 3 0 0 1 1.2 5.8c-.8.4-1.2 1-1.2 1.9V14M12 17v2"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
-  <symbol id="i-power" viewBox="0 0 24 24"><path d="M12 3v8M7 6.3A8 8 0 1 0 17 6.3"/></symbol>
   <symbol id="i-clip" viewBox="0 0 24 24"><path d="M2 12c1.5-4 2.5-6 3.5-6H8c1.2 0 2.4 3 4 6s2.8 6 4 6h2.5c1 0 2-2 3.5-6"/><path d="M2 6h20M2 18h20" stroke-width="1" stroke-dasharray="2 2" opacity=".6"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><path d="M8 8h12v12H8zM4 16V4h12"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M4 12l5 5L20 6"/></symbol>
@@ -46,7 +45,8 @@
   <symbol id="i-folder-plus" viewBox="0 0 24 24"><path d="M3 5h7l2 3h9v11H3zM12 11v6M9 14h6"/></symbol>
   <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></symbol>
-  <symbol id="i-batch" viewBox="0 0 24 24"><path d="M4 5h16M4 12h16M4 19h16M9 3v18"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></symbol>
+  <symbol id="i-eq" viewBox="0 0 24 24"><path d="M3 16c2.5 0 3.5-8 6.5-8s4 7 7 7 2.8-6 4.5-6"/><path d="M3 20h18" opacity=".45"/></symbol>
 </svg>
 
 <div class="studio">
@@ -55,7 +55,7 @@
   <!-- 顶栏：品牌即设置入口 + 图标视图切换 -->
   <header class="topbar rise" style="--d:0ms">
     <button class="brand" id="btn-settings" type="button" title="设置" aria-label="设置" aria-haspopup="dialog">
-      <img class="brand-mark" src="logo.png" alt="" aria-hidden="true">
+      <img class="brand-mark" src="logo.png?v=6" alt="" aria-hidden="true">
       <span class="brand-name">SHADOWVOX</span>
     </button>
     <nav class="tabs" aria-label="视图切换">
@@ -143,27 +143,110 @@
             </div>
           </div>
         </div>
-        <button class="key key-labeled" id="btn-batch" type="button" aria-haspopup="dialog"><svg class="i" aria-hidden="true"><use href="#i-batch"/></svg><span id="batch-button-label">批处理</span></button>
       </section>
       <section class="racks" id="racks" aria-label="处理参数"></section>
     </div>
 
-    <!-- 实际结果图表与社交分享图共用同一画面。 -->
-    <section class="pane pane-report" id="pane-report" hidden aria-label="处理报告">
+    <!-- 实时修音监视器：随播放同步查看音准拉回、入点对齐与前后频谱；静态战报图仅通过导出保存。 -->
+    <section class="pane pane-report" id="pane-report" hidden aria-label="实时修音分析">
       <div class="rp-toolbar">
-        <span class="rp-title" id="rp-title">尚无成品</span>
-        <button class="key" id="rp-listen" type="button" title="试听修正示例" aria-label="定位试听修正示例" disabled><svg class="i"><use href="#i-play"/></svg></button>
-        <button class="rp-action" id="rp-export" type="button" disabled><svg class="i"><use href="#i-download"/></svg>导出分享图</button>
-        <button class="key" id="rp-reveal" type="button" title="在文件夹中显示" aria-label="在文件夹中显示成品" disabled><svg class="i"><use href="#i-reveal"/></svg></button>
+        <div class="rp-head-meta">
+          <span class="rp-title" id="rp-title">尚无成品</span>
+          <span class="rp-feedback" id="rp-feedback" role="status" aria-live="polite"></span>
+        </div>
+        <div class="rp-actions">
+          <button class="key key-labeled" id="rp-listen" type="button" title="定位并试听代表性修正片段" aria-label="定位试听修正示例" disabled><svg class="i" aria-hidden="true"><use href="#i-play"/></svg><span>示例段</span></button>
+          <button class="key key-labeled" id="rp-detail-btn" type="button" title="查看处理记录与参数详情" aria-label="参数详情" aria-haspopup="dialog" disabled><svg class="i" aria-hidden="true"><use href="#i-list"/></svg><span>参数详情</span></button>
+          <button class="rp-action" id="rp-export" type="button" title="生成并保存 1080×1440 声音改造战报 PNG" disabled><svg class="i" aria-hidden="true"><use href="#i-download"/></svg><span>导出分享图</span></button>
+          <button class="key" id="rp-reveal" type="button" title="在文件夹中显示成品" aria-label="在文件夹中显示成品" disabled><svg class="i" aria-hidden="true"><use href="#i-reveal"/></svg></button>
+        </div>
       </div>
-      <div class="rp-poster rp-interactive" id="rp-poster" aria-label="声音改造战报"></div>
-      <p class="rp-feedback" id="rp-feedback" role="status" aria-live="polite"></p>
-      <details class="rp-details"><summary>技术详情与测量口径</summary>
-        <div class="rp-detail-columns"><section><h2>处理记录</h2><dl class="rp-list" id="rp-summary"></dl></section>
-        <section><h2>处理参数</h2><dl class="rp-list" id="rp-params"></dl></section></div>
-        <p id="rp-note"></p>
-        <p>音高使用共同有效帧的音级偏差；节奏对比匹配至同一原唱入点的前后结果。音色比较原始干声与空间效果前的汇总人声，按活动段 RMS 电平归一；频段数值是全链路的相对能量变化，不代表清晰度或空气感评分，也不是单项 EQ 的增益。声场取真实成品。</p>
-      </details>
+
+      <div class="lv-card lv-pitch-card">
+        <div class="lv-head">
+          <span class="lv-title">音准与节奏实时轨迹</span>
+          <div class="lv-legend" aria-hidden="true">
+            <span class="lv-leg"><i class="lv-leg-ref"></i>原唱</span>
+            <span class="lv-leg"><i class="lv-leg-before"></i>修音前</span>
+            <span class="lv-leg"><i class="lv-leg-after"></i>修正后</span>
+            <span class="lv-leg"><i class="lv-leg-delta"></i>拉回量</span>
+          </div>
+          <div class="lv-spans" role="group" aria-label="时间窗口跨度">
+            <button class="lv-span" type="button" data-span="6" aria-pressed="false">6s</button>
+            <button class="lv-span" type="button" data-span="12" aria-pressed="true">12s</button>
+            <button class="lv-span" type="button" data-span="24" aria-pressed="false">24s</button>
+          </div>
+        </div>
+        <div class="lv-canvas-wrap" id="lv-pitch-wrap">
+          <canvas id="lv-pitch" aria-label="随播放实时滚动的音准与节奏对齐轨迹（点击或拖动可定位试听）"></canvas>
+        </div>
+      </div>
+
+      <div class="lv-bottom">
+        <div class="lv-card lv-meter-card">
+          <div class="lv-head">
+            <span class="lv-title">瞬时修正读数</span>
+            <span class="lv-sub" id="lv-state-tag">等待成品</span>
+          </div>
+          <div class="lv-meter-body">
+            <div class="lv-note-row">
+              <div class="lv-note-box">
+                <span class="lv-note-caption">当前音高</span>
+                <strong class="lv-note-val" id="lv-note">—</strong>
+              </div>
+              <div class="lv-delta-stats">
+                <div class="lv-stat-line">
+                  <span class="lv-stat-k">修音前</span>
+                  <span class="lv-stat-v lv-v-before" id="lv-cent-before">—</span>
+                </div>
+                <div class="lv-stat-line">
+                  <span class="lv-stat-k">修正后</span>
+                  <span class="lv-stat-v lv-v-after" id="lv-cent-after">—</span>
+                </div>
+              </div>
+              <span class="lv-pull-pill" id="lv-pull-pill" data-active="false">—</span>
+            </div>
+
+            <div class="lv-cent-gauge" aria-hidden="true">
+              <div class="lv-cent-scale">
+                <span>-100¢</span><span>偏低</span><b class="lv-zero-label">0¢ 准音</b><span>偏高</span><span>+100¢</span>
+              </div>
+              <div class="lv-cent-track">
+                <span class="lv-cent-zone"></span>
+                <span class="lv-cent-zero"></span>
+                <span class="lv-cent-bar" id="lv-cent-bar"></span>
+                <span class="lv-cent-pin lv-pin-before" id="lv-pin-before"></span>
+                <span class="lv-cent-pin lv-pin-after" id="lv-pin-after"></span>
+              </div>
+            </div>
+
+            <div class="lv-timing-foot">
+              <div class="lv-timing-cell">
+                <span class="lv-stat-k">音准中位</span>
+                <span class="lv-stat-v" id="lv-median-summary">—</span>
+              </div>
+              <div class="lv-timing-cell">
+                <span class="lv-stat-k" id="lv-onset-label">入点中位</span>
+                <span class="lv-stat-v" id="lv-onset-val">—</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="lv-card lv-spec-card">
+          <div class="lv-head">
+            <span class="lv-title">实时频谱对比</span>
+            <div class="lv-legend" aria-hidden="true">
+              <span class="lv-leg"><i class="lv-leg-before"></i>修音前</span>
+              <span class="lv-leg"><i class="lv-leg-after"></i><span id="lv-spec-active-name">成品</span></span>
+            </div>
+            <span class="lv-sub" id="lv-loudness-summary">—</span>
+          </div>
+          <div class="lv-canvas-wrap" id="lv-spec-wrap">
+            <canvas id="lv-spec" aria-label="随播放实时跳动的处理前后频谱能量对比曲线"></canvas>
+          </div>
+        </div>
+      </div>
     </section>
   </main>
 
@@ -197,11 +280,55 @@
     <div class="help-body" id="help-body"></div>
   </div>
 
+  <!-- 人声五段均衡器弹窗 -->
+  <div class="modal" id="eq-modal" role="dialog" aria-modal="true" aria-labelledby="eq-title" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box modal-wide eq-box">
+      <div class="modal-head">
+        <svg class="i eq-head-icon" aria-hidden="true"><use href="#i-eq"/></svg>
+        <span class="modal-title" id="eq-title">人声 EQ</span>
+        <button class="key key-flat" type="button" data-close data-initial-focus title="关闭" aria-label="关闭人声 EQ"><svg class="i"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="modal-body eq-body">
+        <div class="eq-presets" id="eq-presets" role="group" aria-label="人声 EQ 预设"></div>
+        <div class="eq-curve-box">
+          <svg class="eq-svg" id="eq-svg" viewBox="0 0 520 148" preserveAspectRatio="none" aria-label="人声五段均衡频率响应曲线"></svg>
+        </div>
+        <div class="eq-bands" id="eq-bands" role="group" aria-label="五段人声均衡调节"></div>
+      </div>
+      <div class="modal-foot eq-foot">
+        <span class="eq-note">实时预览即时生效；提升低频时自动放宽低切保护</span>
+        <button class="key key-labeled" id="eq-reset" type="button">重置</button>
+        <button class="key key-labeled key-primary" id="eq-done" type="button" data-close>完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 处理记录与参数详情弹窗 -->
+  <div class="modal" id="rp-detail-modal" role="dialog" aria-modal="true" aria-labelledby="rp-detail-title" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box modal-wide rp-detail-box">
+      <div class="modal-head">
+        <svg class="i rp-detail-icon" aria-hidden="true"><use href="#i-list"/></svg>
+        <span class="modal-title" id="rp-detail-title">处理记录与参数详情</span>
+        <button class="key key-flat" type="button" data-close data-initial-focus title="关闭" aria-label="关闭参数详情"><svg class="i"><use href="#i-close"/></svg></button>
+      </div>
+      <div class="modal-body rp-detail-body">
+        <div class="rp-detail-columns">
+          <section><h2>处理记录</h2><dl class="rp-list" id="rp-summary"></dl></section>
+          <section><h2>处理参数</h2><dl class="rp-list" id="rp-params"></dl></section>
+        </div>
+        <p class="rp-detail-note" id="rp-note"></p>
+        <p class="rp-detail-note">音高使用共同有效帧的音级偏差；节奏对比匹配至同一原唱入点的前后结果。音色比较原始干声与空间效果前的汇总人声，按活动段 RMS 电平归一；频段数值是全链路的相对能量变化，不代表清晰度或空气感评分，也不是单项 EQ 的增益。声场取真实成品。</p>
+      </div>
+    </div>
+  </div>
+
   <!-- 应用设置 -->
   <div class="modal" id="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title" hidden>
     <div class="modal-backdrop" data-close></div>
     <div class="modal-box modal-wide">
-      <div class="modal-head"><img class="brand-mark" src="logo.png" alt="" aria-hidden="true"><span class="modal-title" id="settings-title">设置</span>
+      <div class="modal-head"><img class="brand-mark" src="logo.png?v=6" alt="" aria-hidden="true"><span class="modal-title" id="settings-title">设置</span>
         <button class="key key-flat" type="button" data-close data-initial-focus title="关闭" aria-label="关闭设置"><svg class="i"><use href="#i-close"/></svg></button></div>
       <div class="modal-body set-body">
         <div class="set-row"><span class="set-label">版本</span><span class="set-value" id="set-version">—</span></div>
@@ -223,45 +350,89 @@
         <div class="set-row set-col">
           <span class="set-label">主题色</span>
           <div class="theme-swatches" id="theme-swatches" role="group" aria-label="主题色">
-            <label class="key key-labeled theme-custom"><input id="theme-custom" type="color" aria-label="自定义主题色">自定义</label>
+            <button class="key key-labeled theme-custom" id="theme-custom" type="button" aria-haspopup="dialog" aria-controls="color-popover" aria-expanded="false" aria-pressed="false" aria-label="自定义主题色"><span class="theme-custom-swatch" aria-hidden="true"></span><span>自定义</span></button>
           </div>
+        </div>
+        <div class="set-row set-col">
+          <div class="set-line">
+            <label class="set-label" id="alignment-language-label" for="alignment-language">歌声语种</label>
+            <button class="key key-labeled set-select" id="alignment-language" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="select-menu" aria-labelledby="alignment-language-label" aria-describedby="alignment-language-note">
+              <span class="set-select-text">自动识别</span><svg class="i set-select-caret" aria-hidden="true"><use href="#i-chevron"/></svg>
+            </button>
+          </div>
+          <span class="set-desc" id="alignment-language-note">用于下次处理及其草稿。默认自动识别，单语种也可手动指定。</span>
         </div>
         <div class="set-row set-col" role="group" aria-labelledby="save-options-label">
           <span class="set-label" id="save-options-label">保存选项</span>
           <div class="save-options">
-            <label><input type="checkbox" data-save-option="save_original_stems">保存原曲分轨</label>
-            <label><input type="checkbox" data-save-option="save_processed_vocal">保存处理后的干声轨</label>
+            <button class="key key-labeled save-option" type="button" role="checkbox" aria-checked="false" data-save-option="save_original_stems">
+              <span class="check-box" aria-hidden="true"><svg class="i"><use href="#i-check"/></svg></span><span>保存原曲分轨</span>
+            </button>
+            <button class="key key-labeled save-option" type="button" role="checkbox" aria-checked="false" data-save-option="save_processed_vocal">
+              <span class="check-box" aria-hidden="true"><svg class="i"><use href="#i-check"/></svg></span><span>保存处理后的干声轨</span>
+            </button>
           </div>
         </div>
         <div class="set-row"><span class="set-label">分离缓存</span><span class="set-value" id="set-cache">—</span>
           <button class="key" id="set-cache-clear" type="button" title="清空分离缓存（再次处理同一原曲需重新分离）" aria-label="清空分离缓存" disabled><svg class="i"><use href="#i-trash"/></svg></button></div>
-        <div class="set-row set-col">
-          <div class="set-line"><span class="set-label">VST3 插件</span><span class="set-desc">仅载入与保存设置，当前不参与音频处理</span>
-            <button class="key" id="vst-add-file" type="button" title="添加 .vst3 文件" aria-label="添加 VST3 文件"><svg class="i"><use href="#i-plus"/></svg></button>
-            <button class="key" id="vst-add-folder" type="button" title="添加 .vst3 文件夹" aria-label="添加 VST3 文件夹"><svg class="i"><use href="#i-folder-plus"/></svg></button></div>
+        <div class="set-row set-col vst-section">
+          <div class="set-line vst-head">
+            <div class="vst-heading">
+              <span class="set-label">VST3 插件</span>
+              <span class="set-desc" id="vst-count">支持挂载外部效果器替换内置环节</span>
+            </div>
+            <div class="vst-actions">
+              <button class="key key-labeled" id="vst-add-file" type="button" title="添加单个 .vst3 插件文件" aria-label="添加 VST3 文件"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span>添加文件</span></button>
+              <button class="key key-labeled" id="vst-add-folder" type="button" title="添加 .vst3 插件包文件夹" aria-label="添加 VST3 文件夹"><svg class="i" aria-hidden="true"><use href="#i-folder-plus"/></svg><span>添加目录</span></button>
+            </div>
+          </div>
           <ul class="vst-list" id="vst-list" aria-label="已添加的 VST3 插件"></ul>
+          <div class="vst-routes" id="vst-routes" role="group" aria-label="处理环节" hidden>
+            <div class="vst-routes-head">
+              <span class="vst-routes-title">环节挂载</span>
+              <span class="vst-routes-note">草稿与导出实时同步</span>
+            </div>
+            <div class="set-line vst-slot" data-active="false">
+              <label id="vst-declip-label" for="vst-declip">削波修复</label>
+              <button class="key key-labeled set-select" id="vst-declip" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="select-menu" aria-labelledby="vst-declip-label vst-declip-choice" data-vst-stage="declip" disabled><span class="set-select-text" id="vst-declip-choice">选择插件</span><svg class="i set-select-caret" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+              <div class="vst-modes" role="group" aria-labelledby="vst-declip-label">
+                <button class="key key-labeled" type="button" data-vst-mode="builtin" aria-pressed="true" disabled>内置</button>
+                <button class="key key-labeled" type="button" data-vst-mode="plugin" aria-pressed="false" disabled>插件</button>
+              </div>
+            </div>
+            <div class="set-line vst-slot" data-active="false">
+              <label id="vst-compression-label" for="vst-compression">人声压缩</label>
+              <button class="key key-labeled set-select" id="vst-compression" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="select-menu" aria-labelledby="vst-compression-label vst-compression-choice" data-vst-stage="compression" disabled><span class="set-select-text" id="vst-compression-choice">选择插件</span><svg class="i set-select-caret" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+              <div class="vst-modes" role="group" aria-labelledby="vst-compression-label">
+                <button class="key key-labeled" type="button" data-vst-mode="builtin" aria-pressed="true" disabled>内置</button>
+                <button class="key key-labeled" type="button" data-vst-mode="plugin" aria-pressed="false" disabled>插件</button>
+              </div>
+            </div>
+            <div class="set-line vst-slot" data-active="false">
+              <label id="vst-deess-label" for="vst-deess">去齿</label>
+              <button class="key key-labeled set-select" id="vst-deess" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="select-menu" aria-labelledby="vst-deess-label vst-deess-choice" data-vst-stage="deess" disabled><span class="set-select-text" id="vst-deess-choice">选择插件</span><svg class="i set-select-caret" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+              <div class="vst-modes" role="group" aria-labelledby="vst-deess-label">
+                <button class="key key-labeled" type="button" data-vst-mode="builtin" aria-pressed="true" disabled>内置</button>
+                <button class="key key-labeled" type="button" data-vst-mode="plugin" aria-pressed="false" disabled>插件</button>
+              </div>
+            </div>
+          </div>
           <p class="set-status" id="vst-status" role="status"></p>
         </div>
       </div>
-    </div>
-  </div>
-
-  <div class="modal" id="batch-dialog" role="dialog" aria-modal="true" aria-labelledby="batch-title" hidden>
-    <div class="modal-backdrop" data-close></div>
-    <div class="modal-box modal-wide batch-box">
-      <div class="modal-head"><svg class="i"><use href="#i-batch"/></svg><span class="modal-title" id="batch-title">批处理队列</span>
-        <button class="key key-flat" type="button" data-close title="关闭队列" aria-label="关闭队列"><svg class="i"><use href="#i-close"/></svg></button></div>
-      <div class="modal-body batch-body">
-        <div class="set-line">
-          <button class="key key-labeled" id="batch-add" type="button" data-initial-focus><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>添加干音</button>
-          <button class="key key-labeled" id="batch-reference" type="button">统一原曲</button>
-          <button class="key key-labeled" id="batch-clear" type="button">清空</button>
+      <div id="select-menu" class="menu select-menu" popover="auto" role="listbox"></div>
+      <div id="color-popover" class="menu color-popover" popover="auto" role="dialog" aria-label="自定义主题色">
+        <div class="color-sv" id="color-sv" tabindex="0" role="slider" aria-label="饱和度与明度">
+          <span class="color-sv-white" aria-hidden="true"></span>
+          <span class="color-sv-black" aria-hidden="true"></span>
+          <span class="color-sv-thumb" id="color-sv-thumb" aria-hidden="true"></span>
         </div>
-        <p class="set-status">可以多选或拖入干音。每条任务可更换原曲，处理参数和输出目录取自工作台。</p>
-        <ul class="batch-list" id="batch-list" aria-label="待处理文件"></ul>
-        <p class="set-status" id="batch-status" role="status"></p>
+        <input id="color-hue" class="color-hue" type="range" min="0" max="360" step="1" aria-label="色相">
+        <div class="color-hex-row">
+          <label class="color-hex-label" for="color-hex">HEX</label>
+          <input id="color-hex" class="color-hex" type="text" maxlength="7" spellcheck="false" autocomplete="off" aria-label="十六进制颜色值">
+        </div>
       </div>
-      <div class="modal-foot"><button class="key key-labeled key-primary" id="batch-start" type="button">开始批处理</button></div>
     </div>
   </div>
 

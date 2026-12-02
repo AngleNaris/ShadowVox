@@ -15,6 +15,8 @@ if getattr(sys,"frozen",False) and _LEGACY.is_dir() and not DATA_ROOT.exists():
 OUT_DIR = DATA_ROOT / "out"
 WORK_DIR = DATA_ROOT / "work"
 
+ALIGNMENT_LANGUAGES = {'auto': '自动识别', 'zh': '普通话', 'en': '英语', 'ja': '日语', 'ko': '韩语'}
+
 FCPE_ONNX = MODELS / "fcpe.onnx"
 VOCODER_ONNX = MODELS / "hifigan_pkg" / "pc_nsf_hifigan_44.1k_hop512_128bin_2025.02.onnx"
 VOCAL_MDX_ONNX = MODELS / "mdx_vocals.onnx"

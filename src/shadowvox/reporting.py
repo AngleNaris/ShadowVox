@@ -9,6 +9,7 @@ import numpy as np
 import soundfile as sf
 
 from . import audio, report_analysis
+from .config import ALIGNMENT_LANGUAGES
 
 
 CENTERS = (40, 63, 100, 160, 250, 400, 630, 1000, 1600, 2500, 4000, 6300, 10000, 16000)
@@ -100,6 +101,19 @@ def _value(value, unit='', digits=1):
     return f'{value:.{digits}f}{unit}'
 
 
+def alignment_summary(rhythm):
+    language = ALIGNMENT_LANGUAGES[rhythm['language']]
+    basis = rhythm.get('alignment_basis')
+    if basis == 'chinese-phonemes':
+        return f'{language} · HubertFA 音素对齐'
+    if basis == 'lyrics+audio':
+        return f"{language} · Whisper 与声学匹配（{rhythm['lyric_anchors']} 个锚点）"
+    if basis == 'audio':
+        return f'{language} · 声学对齐'
+    reason = '唱词识别不可用' if rhythm.get('lyric_error') else '唱词证据不足'
+    return f'{language} · {reason}，保留原位置'
+
+
 def summary_rows(report, metrics):
     options = report.get('options', {})
     rhythm = report.get('rhythm', {})
@@ -123,7 +137,8 @@ def summary_rows(report, metrics):
         ('参考匹配置信度', _value(align.get('mean_confidence'), '', 2)),
         ('节奏匹配', rhythm_text),
         ('AI 降噪', f"开启 · {denoise.get('strength', 1) * 100:.0f}%" if denoise.get('enabled') else '关闭'),
-        ('削波修复', '已应用' if declip.get('applied') else ('关闭' if declip.get('disabled') else '未检测到明显削波')),
+        ('削波修复', f"VST3 · {declip['vst3']['name']}" if declip.get('vst3') else
+         ('已应用' if declip.get('applied') else ('关闭' if declip.get('disabled') else '未检测到明显削波'))),
         ('处理时间', _value(report.get('elapsed_seconds'), ' 秒')),
     ]
     if (ks := report.get('key_shift')) and ks.get('applied'):
@@ -131,6 +146,9 @@ def summary_rows(report, metrics):
     if (pf := report.get('partial_fadeout')) and pf.get('applied'):
         rows.append(('半曲末尾淡出', f"唱至 {pf['last_vocal_seconds']:.1f}s，缓冲 {pf['buffer_seconds']:.1f}s 后淡出至 {pf['end_seconds']:.1f}s（原曲 {pf['original_song_seconds']:.1f}s）"))
     mixing_info = report.get('mixing') or {}
+    for stage, label in (('compression', '人声压缩'), ('deess', '去齿')):
+        if plugin := mixing_info.get('vst3', {}).get(stage):
+            rows.append((label, f"VST3 · {plugin['name']}"))
     if (adp := mixing_info.get('adaptive_eq')) and adp.get('adaptive_bells'):
         bells_txt = ' · '.join(f"{hz:.0f}Hz {g:+.1f}dB" for hz, g, *_ in adp['adaptive_bells'])
         rows.append(('自适应声谱校正', bells_txt))
@@ -138,6 +156,8 @@ def summary_rows(report, metrics):
         rows.append(('M/S 伴奏避让',
                      f"Mid 清晰 {msd['mid_pres_duck_db']:.1f} dB / 声体 {msd['mid_body_duck_db']:.1f} dB"
                      f"（{msd['body_band_hz'][0]:.0f}–{msd['body_band_hz'][1]:.0f} Hz）"))
+    if rhythm.get('language') in ALIGNMENT_LANGUAGES:
+        rows.append(('歌声对齐', alignment_summary(rhythm)))
     if lyrics := report.get('lyrics'):
         rows.append(('LRC 歌词', lyrics['detail']))
     separation = report.get('dry_separation')
@@ -234,11 +254,18 @@ PARAM_LABELS = {
 
 
 def parameter_rows(report):
+    from .mixing import VOCAL_EQ_BANDS, normalize_vocal_eq
+
     options = report.get('options', {})
     rows = []
     for key, (label, unit, scale) in PARAM_LABELS.items():
         if options.get(key) is not None:
             rows.append((label, _value(options[key] * scale, unit)))
+    eq = normalize_vocal_eq(options.get('vocal_eq'))
+    if eq:
+        parts = [f'{label} {eq[key]:+.1f} dB' for key, label, *_ in VOCAL_EQ_BANDS if abs(eq[key]) >= 0.05]
+        if parts:
+            rows.append(('人声 EQ', ' / '.join(parts)))
     rows.append(('混音效果', '开启' if options.get('mix_effects') else '关闭'))
     return rows
 
@@ -276,7 +303,9 @@ def html_report(report, metrics, output_path):
         return ''.join('<tr>' + ''.join(f'<td>{escape(str(cell))}</td>' for cell in row) + '</tr>' for row in rows)
     filename = escape(Path(output_path).name)
     model = visual_payload(report, metrics, None, output_path)
-    model.pop('path', None)  # 离线分享文件不需要本机完整路径。
+    model.pop('path', None)  # 离线分享文件不需要本机完整路径与桌面实时滚动序列。
+    if isinstance(model.get('visual', {}).get('pitch'), dict) and 'series' in model['visual']['pitch']:
+        model['visual'] = dict(model['visual'], pitch={k: v for k, v in model['visual']['pitch'].items() if k != 'series'})
     serialized = json.dumps(model, ensure_ascii=False).replace('<', '\\u003c').replace('>', '\\u003e')
     ui = Path(__file__).with_name('ui')
     css = (ui/'report.css').read_text(encoding='utf-8')

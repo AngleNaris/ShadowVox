@@ -22,6 +22,7 @@ import numpy as np
 import soundfile as sf
 
 from shadowvox.gui import StudioWindow
+from shadowvox.gui_bridge import Bridge
 from shadowvox import __version__, config as C
 
 OUT = ROOT/'out/releases'/__version__/'workflow'
@@ -78,7 +79,8 @@ class Harness:
 
     def center(self, selector):
         r = self.jsj(f"(() => {{ const r = document.querySelector({json.dumps(selector)}).getBoundingClientRect(); return [r.left + r.width/2, r.top + r.height/2]; }})()")
-        return QPoint(round(r[0]), round(r[1]))
+        zoom = self.window.view.zoomFactor()
+        return QPoint(round(r[0] * zoom), round(r[1] * zoom))
 
     def reveal(self, selector, block='nearest'):
         self.js(f"document.querySelector({json.dumps(selector)}).scrollIntoView({{block:{json.dumps(block)}}}); 1")
@@ -118,12 +120,19 @@ def check_gui():
 
     h.click('#genre-button')
     h.until("$('#genre-menu').matches(':popover-open') && $('#genre-button').getAttribute('aria-expanded') === 'true'", 5)
-    assert js("$$('#genre-list button').length === 8 && $('#genre-manual').disabled")
+    assert js("$$('#genre-list button .genre-summary').length === 8 && $('#genre-manual').disabled")
+    h.key(Qt.Key_Down)
+    assert js("document.activeElement === $$('#genre-list .menu-item')[2]")
     h.shot('genre-presets')
     h.key(Qt.Key_Escape)
     h.until("!$('#genre-menu').matches(':popover-open') && document.activeElement.id === 'genre-button'", 5)
     h.click('#genre-button'); h.click('[data-genre="说唱"]')
-    assert js("params().genre_preset === '说唱' && $('#sound-correction').disabled && $('#sound-beauty').disabled && $('#sound-mixdown').disabled && $('[data-switch=mix_effects]').disabled && !$('#genre-banner').hidden")
+    assert js("params().genre_preset === '说唱' && $('#sound-correction').disabled && $('#sound-beauty').disabled && $('#sound-mixdown').disabled && !$('#genre-banner') && !$('#genre-panel').inert && $('#genre-panel').getAttribute('aria-hidden') === 'false'")
+    h.click('#genre-button')
+    h.until("$('#genre-menu').matches(':popover-open') && document.activeElement.dataset.genre === '说唱'", 5)
+    assert js("getComputedStyle($('[data-genre=说唱] .genre-check')).visibility === 'visible'")
+    h.shot('genre-selected')
+    h.key(Qt.Key_Escape)
     h.shot('genre-locked')
     h.click('#btn-settings')
     assert js('!saveOptions().save_original_stems && !saveOptions().save_processed_vocal')
@@ -134,7 +143,7 @@ def check_gui():
     w.view.reload(); h.wait(1500); h.target = w.view.focusProxy()
     assert js("saveOptions().save_original_stems && saveOptions().save_processed_vocal && params().genre_preset === '说唱' && $('#sound-correction').disabled")
     h.click('#genre-unlock')
-    assert js("params().genre_preset === '' && !$('#sound-correction').disabled && $('#genre-banner').hidden")
+    assert js("params().genre_preset === '' && !$('#sound-correction').disabled && $('#genre-panel').inert && $('#genre-panel').getAttribute('aria-hidden') === 'true'")
     js("applyPreset({params:{}}); 1")
 
     # 双轴：键盘微调、悬停读数、斜拖同时调整、双击复位。
@@ -164,11 +173,24 @@ def check_gui():
     assert js('P.mixdown') == 99
     h.dclick(h.center('#sound-mixdown')); assert js('P.mixdown') == 100
 
-    # 旁路只锁两块面板的纵轴及混音推子。
-    h.click('[data-switch=mix_effects]')
-    assert js("document.querySelector('#sound-fusion').disabled && document.querySelector('#sound-mixdown').disabled")
-    h.shot('mix-bypassed')
-    h.click('[data-switch=mix_effects]'); assert js('SW.mix_effects && !document.querySelector("#sound-fusion").disabled')
+    assert js("!$('#btn-batch') && !$('#batch-dialog') && !$('[data-switch=mix_effects]') && params().mix_effects")
+    js("setSound({beauty: 60, fusion: 40}); showSoundView('fine'); 1")
+    h.until("!$('#sound-fine').hidden && soundPosition('mix_eq') === 120 && soundPosition('mix_delay') === 80", 5)
+    before = h.jsj('params()')
+    assert before['fine_tuning'] == {}
+    h.shot('fine-controls')
+    js("setSound({mix_eq: 84, mix_delay: 70}); showSoundView('basic'); 1")
+    h.until("!$('#sound-basic').hidden && soundPosition('beauty') === 42 && soundPosition('fusion') === 35", 5)
+    assert h.jsj('params().fine_tuning') == {'mix_eq': 84, 'mix_delay': 70}
+    h.click('.pad[data-slot="2"]')
+    h.js("$('#sound-beauty').focus(); 1"); h.key(Qt.Key_Up)
+    assert h.jsj('params().fine_tuning') == {'mix_delay': 70}
+    h.click('[data-sound-view=fine]')
+    h.until("!$('#sound-fine').hidden && soundPosition('mix_eq') === 86 && soundPosition('mix_delay') === 70", 5)
+    h.click('.pad[data-slot="2"]')
+    h.until("soundPosition('mix_eq') === 84 && soundPosition('mix_delay') === 70", 5)
+    js("applyPreset({params:{}}); showSoundView('basic'); 1")
+    h.until("!$('#sound-basic').hidden", 5)
     # 预设：左键空槽保存；改参数后左键应用；右键待确认，再右键删除
     h.click('.pad[data-slot="3"]'); assert js("JSON.parse(localStorage.getItem('sv_presets'))['3'].params.correction") == 50
     js("document.querySelector('#sound-beauty').focus(); 1"); h.key(Qt.Key_Up); assert js('P.beauty') == 51
@@ -287,13 +309,18 @@ def check_gui():
     # 草稿：调整参数后自动切到草稿并在后台更新当前位置
     draft_events = []
     w.bridge.draftState.connect(lambda payload: draft_events.append(json.loads(payload)))
-    prior_fusion = js('P.fusion')
-    js("document.querySelector('#sound-fusion').focus(); 1"); h.key(Qt.Key_Up)
-    assert js('P.fusion') == prior_fusion + 1
+    revision = w.bridge.draft_revision
+    h.click('[data-sound-view=fine]')
+    h.until("Object.keys(fineBase).length === 16 && !$('#sound-fine').hidden", 5)
+    assert w.bridge.draft_revision == revision
+    prior_reverb = js("soundPosition('mix_reverb')")
+    js("$('#sound-mix_reverb').focus(); 1"); h.key(Qt.Key_Left)
+    assert js('fineTuning.mix_reverb') == prior_reverb - 1
     h.until("['ready','error'].includes(document.querySelector('#player').dataset.cache)", 60)
     assert draft_events and draft_events[-1]['state'] == 'ready', draft_events
     assert w.bridge.player.selected == 1 and w.bridge.draft_range[1] > w.bridge.draft_range[0]
     h.shot('draft-ready')
+    h.click('[data-sound-view=basic]')
 
     # 关闭预览后，编辑和跳转只更新参数及播放位置。再次启用才重新生成草稿。
     h.js("document.querySelector('#live-preview').focus(); 1"); h.key(Qt.Key_Space)
@@ -301,7 +328,7 @@ def check_gui():
     assert not w.bridge.live_preview and js("document.querySelector('.src[data-src=\"1\"]').disabled")
     assert js("localStorage.getItem('sv_live_preview')") == 'false'
     revision = w.bridge.draft_revision
-    js("document.querySelector('#sound-fusion').focus(); 1"); h.key(Qt.Key_Up)
+    js("document.querySelector('#sound-beauty').focus(); 1"); h.key(Qt.Key_Up)
     h.click('#p-start'); h.click('.src[data-src="0"]'); h.wait(400)
     assert w.bridge.draft_revision == revision and not w.bridge.draft_timer.isActive()
     assert w.bridge.draft_worker is None and draft_events[-1]['state'] == 'empty'
@@ -310,20 +337,46 @@ def check_gui():
     h.click('#live-preview'); h.until("document.querySelector('#player').dataset.cache === 'ready'", 60)
     assert w.bridge.live_preview and w.bridge.player.selected == 1
 
-    # 第二个版本：后期旁路仍走固定母带，版本菜单可切回 V1。
+    # 真实 VST3 替换人声压缩，切换设置自动更新当前草稿。
+    plugin = ROOT/'plugins/ZL Compressor.vst3'
+    before = w.bridge.player.tracks[1].copy()
+    h.click('#btn-settings')
+    with patch('shadowvox.gui_bridge.QFileDialog.getExistingDirectory', return_value=str(plugin)):
+        h.click('#vst-add-folder')
+    h.until("$('#vst-compression').options.length === 2", 5)
+    h.reveal('#vst-compression')
+    js("$('#vst-compression').focus(); 1")
+    h.key(Qt.Key_Down)
+    h.until("$('#vst-compression').dataset.saved.endsWith('ZL Compressor.vst3')", 10)
+    assert w.bridge.plugin_assignments() == {}
+    plugin_mode = '.vst-routes .set-line:has(#vst-compression) [data-vst-mode="plugin"]'
+    builtin_mode = '.vst-routes .set-line:has(#vst-compression) [data-vst-mode="builtin"]'
+    h.reveal(plugin_mode)
+    js(f'$( {json.dumps(plugin_mode)} ).focus(); 1'); h.key(Qt.Key_Space)
+    h.until("$('#vst-compression').dataset.enabled === 'true'", 10)
+    h.until("$('#player').dataset.cache === 'ready'", 60)
+    assert not np.allclose(before, w.bridge.player.tracks[1])
+    h.shot('vst-assignments')
+    h.key(Qt.Key_Escape)
+
+    # 第二个版本：独立关闭母带密度，保留精细混响并仍走固定母带。
     h.click('#btn-settings'); h.click('[data-save-option=save_original_stems]')
     h.key(Qt.Key_Escape); h.wait(350)
-    h.click('[data-switch=mix_effects]')
+    js('setSound({mixdown: 0}); 1')
     h.click('#go'); h.until('run.busy', 10); h.until('state.ready && !run.busy && !run.settling && current === 2')
     assert (folder/'dry_V2.wav').is_file()
     second_report = json.loads((folder/'dry_V2.report.json').read_text(encoding='utf-8'))
     assert set(second_report['stems']) == {'processed_vocal'}
     assert not (folder/'dry_V2_reference_vocal.wav').exists() and not (folder/'dry_V2_instrumental.wav').exists()
     dry_stereo, _ = sf.read(second_report['stems']['processed_vocal'], dtype='float32')
-    np.testing.assert_array_equal(dry_stereo[:, 0], dry_stereo[:, 1])
-    bypassed = second_report['mixing']
-    assert not bypassed['enabled'] and bypassed['engine'] == 'C+' and bypassed['readback_verified']
-    assert not bypassed['density']['applied'] and bypassed['measured_output_true_peak_dbtp'] <= -.5
+    assert np.isfinite(dry_stereo).all() and dry_stereo.shape[1] == 2
+    assert second_report['options']['mix_reverb'] == (prior_reverb - 1) / 100
+    mastering = second_report['mixing']
+    assert mastering['enabled'] and mastering['engine'] == 'C+' and mastering['readback_verified']
+    assert set(mastering['vst3']) == {'compression'}
+    assert mastering['vst3']['compression']['name'] == 'ZL Compressor'
+    assert mastering['compression_ratio'] is None
+    assert not mastering['density']['applied'] and mastering['measured_output_true_peak_dbtp'] <= -.5
     h.click('#p-ver-btn'); h.wait(300); h.shot('versions')
     h.click('#ver-menu .menu-item:last-child'); h.until('current === 1', 30)
     assert js("document.querySelector('#rp-title').textContent").startswith('V1')
@@ -332,6 +385,16 @@ def check_gui():
 
     # 弹窗：设置可用 Esc 关闭并把焦点还给品牌按钮
     h.click('#btn-settings'); h.wait(400); assert not js("document.querySelector('#settings').hidden")
+    assert js("$('#vst-compression').value.endsWith('ZL Compressor.vst3')")
+    h.click(builtin_mode)
+    h.until("$('#vst-compression').dataset.enabled === 'false'", 10)
+    assert w.bridge.plugin_assignments() == {}
+    assert js("$('#vst-compression').value.endsWith('ZL Compressor.vst3')")
+    h.until("$('#player').dataset.cache === 'ready'", 60)
+    h.click(plugin_mode)
+    h.until("$('#vst-compression').dataset.enabled === 'true'", 10)
+    assert w.bridge.plugin_assignments() == {'compression': str(plugin)}
+    h.until("$('#player').dataset.cache === 'ready'", 60)
     h.shot('settings'); h.key(Qt.Key_Escape); h.wait(300)
     assert js("document.querySelector('#settings').hidden && document.activeElement.id === 'btn-settings'")
     h.click('#dry-has-backing')
@@ -343,19 +406,9 @@ def check_gui():
     w.bridge.filesDropped.emit(json.dumps(dict(paths=[str(changed_input)], x=c.x(), y=c.y())))
     h.until("inputs.dry.endsWith('alternate-dry.wav') && !params().dry_has_backing", 10)
 
-    # 批量从工作台读取保存选项，单独开启原曲分轨。
-    h.click('#btn-settings'); h.click('[data-save-option=save_original_stems]')
-    h.click('[data-save-option=save_processed_vocal]'); h.key(Qt.Key_Escape); h.wait(350)
-    js("applyPreset({params:{correction:0}, switches:{mix_effects:false}}); 1")
-    h.click('#btn-batch')
-    with patch('shadowvox.gui_bridge.QFileDialog.getOpenFileNames', return_value=([str(changed_input)], '')):
-        h.click('#batch-add')
-        h.until('batch.jobs.length === 1', 10)
-    h.click('#batch-start')
-    h.until("batch.jobs[0].state === 'done' && !batch.running")
-    batch_report = json.loads((folder/'alternate-dry_V1.report.json').read_text(encoding='utf-8'))
-    assert set(batch_report['stems']) == {'reference_vocal', 'instrumental'}
-    assert all(Path(path).is_file() for path in batch_report['stems'].values())
+    w.bridge.filesDropped.emit(json.dumps(dict(paths=[str(selftest/'dry.wav'), str(changed_input)], x=c.x(), y=c.y())))
+    h.wait(250)
+    assert js("inputs.dry.endsWith('alternate-dry.wav')")
 
     evidence['passed'] = True
     (OUT/'result.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -366,7 +419,9 @@ def check_gui():
 def run():
     OUT.mkdir(parents=True,exist_ok=True)
     C.DATA_ROOT=OUT/'profile';C.DATA_ROOT.mkdir(exist_ok=True)
-    with patch('shadowvox.gui.QSettings',side_effect=lambda *args: QSettings(str(OUT/'window.ini'),QSettings.Format.IniFormat)):
+    with tempfile.TemporaryDirectory(dir=OUT) as folder, \
+         patch.object(Bridge, 'plugin_index', return_value=Path(folder)/'plugins.json'), \
+         patch('shadowvox.gui.QSettings',side_effect=lambda *args: QSettings(str(OUT/'window.ini'),QSettings.Format.IniFormat)):
         check_gui()
 
 

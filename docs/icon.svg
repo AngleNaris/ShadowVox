@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000" viewBox="0 0 1000 1000">
+  <defs>
+    <linearGradient id="shadowvox-frame" x1="10.67" y1="989.33" x2="982.78" y2="17.22" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#B84B7E"/>
+      <stop offset=".53" stop-color="#FF88C2"/>
+      <stop offset="1" stop-color="#B84B7E"/>
+    </linearGradient>
+  </defs>
+  <rect fill="url(#shadowvox-frame)" width="1000" height="1000"/>
+  <rect fill="#000000" x="36.1" y="36.1" width="927.8" height="927.8"/>
+  <g fill="#FFFFFF">
+    <!-- 右翼：高挑飞刺剑锷 + 共束阶梯刀脊 + 与左外弦严格共线的匕首底尖 -->
+    <path d="
+      M 588.0,218.0
+      Q 704,204 814.0,180.0
+      Q 782,212 716.1,254.0
+      L 726.7,250.1
+      L 648.1,418.0 L 655.4,415.3
+      L 590.4,554.0 L 597.7,551.3
+      L 470.0,824.0
+      L 415.3,694.0
+      L 632.0,260.0
+      Q 642,226 588.0,218.0 Z
+    "/>
+
+    <!-- 左翼外弦·上段 -->
+    <path d="
+      M 190.0,276.0
+      L 278.0,244.1
+      L 373.9,472.0
+      L 364.0,490.5 L 343.9,474.9 L 330.3,492.0
+      L 252.0,306.0
+      Q 238.0,282.0 190.0,276.0 Z
+    "/>
+
+    <!-- 左翼外弦·下段 -->
+    <polygon points="341.2,518.0 354.9,500.9 375.0,516.5 384.9,498.0 432.8,611.9 404.6,668.5"/>
+
+    <!-- 左翼内弦 -->
+    <path d="
+      M 300.6,235.9
+      L 416.0,194.0
+      Q 354.4,232.1 360.4,264.1
+      L 465.8,545.9
+      L 446.9,583.6
+      Z
+    "/>
+  </g>
+</svg>

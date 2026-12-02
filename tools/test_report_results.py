@@ -26,6 +26,10 @@ class ResultsTests(unittest.TestCase):
         self.assertAlmostEqual(result['before_median'],35.)
         self.assertAlmostEqual(result['after_median'],5.)
         self.assertGreater(min(v for v in result['window']['reference'] if v),56.)
+        self.assertIn('series', result)
+        self.assertGreater(len(result['series']['after']), 200)
+        self.assertIsNone(result['series']['after'][0])
+        self.assertIsNotNone(result['series']['after'][-1])
         self.assertFalse(analysis.pitch_result(np.zeros(50),np.zeros(50),np.zeros(50))['available'])
 
     def test_placement_sign_and_common_actual_onsets_are_calibrated(self):

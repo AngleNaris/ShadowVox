@@ -3,10 +3,11 @@ import sys
 import unittest
 from pathlib import Path
 import tempfile
+from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from shadowvox.lyric_anchors import match_words, read_lrc, _recognize, _needs_phrase_recognition
+from shadowvox.lyric_anchors import match_words, read_lrc, recognize_anchors, _recognize, _needs_phrase_recognition
 
 
 class LrcReadingTests(unittest.TestCase):
@@ -27,6 +28,22 @@ class LrcReadingTests(unittest.TestCase):
             lyrics.write_text('[ti:歌名]\n没有时间戳', encoding='utf-8')
             with self.assertRaises(ValueError):
                 read_lrc(lyrics)
+
+    def test_multilingual_lrc_keeps_audio_times_and_rejects_another_version(self):
+        tokens = 'we walk home beside quiet water at dawn'.split()
+        reference = [(1.2 + i * .8, word, 'en') for i, word in enumerate(tokens)]
+        dry = [(t + .1, word, lang) for t, word, lang in reference]
+        with patch('whisper.load_model'), patch('shadowvox.lyric_anchors._recognize',
+                side_effect=[(reference, 'en'), (dry, 'en')] * 2) as recognize:
+            correct, verified = recognize_anchors(None, None, 44100, language='en',
+                           lyrics=[(1., 'we walk home beside quiet water at dawn')])
+            wrong, unverified = recognize_anchors(None, None, 44100, language='en',
+                           lyrics=[(1., 'Winter stars are falling from the empty sky')])
+        self.assertTrue(correct)
+        self.assertEqual(correct, wrong)
+        self.assertTrue(verified and {t for _, t in correct} <= verified[0])
+        self.assertEqual(unverified, [])
+        self.assertTrue(all(call.kwargs['language'] == 'en' for call in recognize.call_args_list))
 
 
 def words(text, start=0., step=.3):

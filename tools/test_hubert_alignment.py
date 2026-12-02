@@ -317,6 +317,33 @@ class HubertTests(unittest.TestCase):
             cache.plan(Options(), wave)
         rebuild.assert_called_once()
 
+    def test_windows_skip_long_silent_intros_and_solos(self):
+        active = np.zeros(400, bool)  # 40s @ 10Hz
+        active[90:160] = True         # 9..16s singing
+        active[300:380] = True        # 30..38s singing after 14s solo
+        wins = list(hfa._windows(active, active, 40.))
+        self.assertEqual(len(wins), 2)
+        self.assertAlmostEqual(wins[0][0], 8.5)
+        self.assertAlmostEqual(wins[0][1], 16.5)
+        self.assertAlmostEqual(wins[1][0], 29.5)
+        self.assertAlmostEqual(wins[1][1], 40.)
+
+    def test_prune_outlier_words_removes_isolated_spike_but_keeps_phrase_shift(self):
+        # 句内孤立坏点（第 3 字跳变 -180ms）应被剔除，连贯乐句偏移保留
+        deltas = [.06, .07, -.15, .08, .07, .06]
+        pairs = [(word(f'w{i}', 1. + i * .35), word(f'w{i}', 1. + i * .35 + d)) for i, d in enumerate(deltas)]
+        pruned = hfa._prune_outlier_words(pairs)
+        self.assertEqual([a['text'] for a, _ in pruned], ['w0', 'w1', 'w3', 'w4', 'w5'])
+
+    def test_recognizer_keeps_high_confidence_repeated_chorus_but_filters_loops(self):
+        chorus = '飘来飘去就这么飘来飘去飘来飘去就这么飘来飘去'
+        loop = '啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊啊'
+        model = SimpleNamespace(transcribe=lambda *a, **kw: {'segments': [
+            {'text': chorus, 'avg_logprob': -.4, 'compression_ratio': 3.0},
+            {'text': loop, 'avg_logprob': -.3, 'compression_ratio': 3.2},
+        ]})
+        self.assertEqual(hfa._text(model, np.zeros(16000), 16000), chorus)
+
     def test_recognizer_is_explicitly_chinese_and_filters_hallucination(self):
         model=SimpleNamespace(transcribe=lambda *args,**kw: self.transcribe(kw))
         self.assertEqual(hfa._text(model,np.zeros(16000),16000),'爱你')

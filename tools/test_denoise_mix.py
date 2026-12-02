@@ -13,7 +13,40 @@ from scipy.signal import correlate, correlation_lags, resample_poly
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT / "src"))
 from shadowvox import denoise, mixing, pipeline, repair
+from shadowvox.live_preview import PreviewCache
 from shadowvox.vst_host import open_editor
+
+
+class VstRoutingTests(unittest.TestCase):
+    def test_vst_supplants_internal_compression_and_deesser(self):
+        sr = 44100
+        voice = (.3*np.sin(np.arange(sr)*2*np.pi*440/sr)).astype(np.float32)
+        effects = {'compression': {'path': 'compressor.vst3'}, 'deess': {'path': 'deesser.vst3'}}
+        def render(stage, signal, sr, effect, **_):
+            return signal, {'name': effect['path']}
+
+        with patch('shadowvox.vst_host.apply_effect', side_effect=render) as apply, \
+             patch.object(mixing, 'compress') as compress, patch.object(mixing, 'deess') as deess, \
+             patch.object(mixing, 'peak_compress') as peak:
+            _, stats = mixing.enhance(voice, np.zeros((2,sr)), sr, space=0., vst_effects=effects)
+        self.assertEqual([call.args[0] for call in apply.call_args_list], ['compression', 'deess'])
+        for builtin in (compress, deess, peak):
+            builtin.assert_not_called()
+        self.assertEqual(set(stats['vst3']), set(effects))
+
+    def test_repaired_preview_cache_refreshes_after_saving_plugin_state(self):
+        voice = np.ones(32, dtype=np.float32)
+        preview = PreviewCache(dict(options={'declip': False}, dry_input=voice), {})
+        effect = dict(path='repair.vst3', revision=('initial', ''))
+        opts = pipeline.Options(declip=False, denoise=False, vst_effects={'declip': effect})
+        with patch('shadowvox.vst_host.apply_effect', side_effect=[(voice*.5, {}), (voice*.25, {})]) as apply:
+            np.testing.assert_array_equal(preview.source(opts), voice*.5)
+            np.testing.assert_array_equal(preview.source(opts), voice*.5)
+            effect['revision'] = ('edited', '')
+            np.testing.assert_array_equal(preview.source(opts), voice*.25)
+            opts.vst_effects = None
+            np.testing.assert_array_equal(preview.source(opts), voice)
+        self.assertEqual(apply.call_count, 2)
 
 
 class DenoiseTests(unittest.TestCase):

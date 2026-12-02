@@ -29,7 +29,7 @@ class Options:
     rhythm: bool = True             # 入点级节奏对齐（跟原唱对齐，只修入点，不逐字硬贴）
     rhythm_max_rate: float = 0.10   # 局部时间伸缩上限，10%=最多拉伸/压缩 10%
     rhythm_mode: str = "full"       # Signalsmith 受限变时 | guarded 历史入点对照
-    alignment_backend: str = "hubertfa_zh"  # 当前桌面仅支持中文歌声
+    alignment_backend: str = "hubertfa_zh"
     separate_model: str = DEFAULT_MODEL
     reuse_stems: bool = True
     mix: bool = True
@@ -60,6 +60,22 @@ class Options:
     mix_profile: dict | None = None
     auto_key_shift: bool = True     # 自动检测干声与原曲整半音异调并同步移调伴奏与参考音高
     partial_fadeout: bool = True    # 干声仅演唱前半段时，在末尾预留缓冲并平滑淡出整曲
+    alignment_language: str = 'zh'
+    vst_effects: dict | None = None
+    vocal_eq: dict | None = None
+
+    @property
+    def full_alignment_backend(self):
+        return 'multilingual' if self.alignment_language != 'zh' else self.alignment_backend
+
+    @property
+    def needs_pitch_mapping(self):
+        return (self.rhythm_mode == 'full' and self.full_alignment_backend in ('hubertfa_zh', 'multilingual')
+                and self.pitch_mode == 'register' and self.strength > 0)
+
+    @property
+    def uses_full_alignment(self):
+        return self.rhythm_mode == 'full' and (bool(self.rhythm and self.rhythm_strength) or self.needs_pitch_mapping)
 
 
 def _detect_octave(dry_f0, ref_f0, move_seconds):
@@ -159,8 +175,12 @@ def validate_reference(song, reference_vocal, instrumental):
 
 
 def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=print, capture=None,
-        *, reference_vocal=None, instrumental=None, capture_vocal_mix=False, lyrics_path=None):
+        *, reference_vocal=None, instrumental=None, capture_vocal_mix=False, lyrics_path=None, checkpoint=None):
     opts = opts or Options()
+    if opts.alignment_language not in C.ALIGNMENT_LANGUAGES:
+        raise ValueError(f'不支持的歌声语种：{opts.alignment_language}')
+    if opts.alignment_backend != opts.full_alignment_backend:
+        opts = replace(opts, alignment_backend=opts.full_alignment_backend)
     if opts.fixed_master and not opts.genre_preset:
         from .mastering import TARGET_LUFS, TRUE_PEAK_CEILING
         opts = replace(opts, target_lufs=TARGET_LUFS, true_peak_ceiling=TRUE_PEAK_CEILING)
@@ -179,6 +199,7 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
     out_path = Path(out_path) if out_path else C.OUT_DIR / f"{dry_path.stem}_autotuned.wav"
     work_dir = Path(work_dir) if work_dir else C.WORK_DIR / source_path.stem
     report = {"app_version": __version__, "dry": str(dry_path), **reference, "options": asdict(opts)}
+    vst_effects = report['options'].pop('vst_effects') or {}
     if not 0 <= opts.strength <= 1:
         raise ValueError("修音强度必须在 0 到 1 之间")
     if not 0 <= opts.mix_space <= 2:
@@ -206,12 +227,11 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
     if capture is not None:
         capture['dry_input'] = dry.copy()
     report["dry_seconds"] = round(len(dry) / C.VOC_SR, 2)
-    from .repair import repair_clipping
-    if opts.declip:
-        dry, report["declip"] = repair_clipping(dry,C.VOC_SR)
-    else:
-        report["declip"] = {"applied": False, "disabled": True}
-    if report["declip"]["applied"]:
+    from .repair import prepare_vocal
+    dry, report['declip'] = prepare_vocal(dry, C.VOC_SR, opts.declip, vst_effects.get('declip'), checkpoint=checkpoint)
+    if plugin := report['declip'].get('vst3'):
+        log(f"[修复] 削波修复使用 VST3 · {plugin['name']}")
+    elif report['declip']['applied']:
         log("[修复] 修复明显的数字削波")
     if capture is not None:
         capture['dry_before_denoise'] = dry.copy()
@@ -271,11 +291,11 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
     reference_shift = 0.
     rhythm_pieces = None
     rhythm_amount = opts.rhythm_strength if opts.rhythm else 0.
-    chinese_pitch = opts.alignment_backend == 'hubertfa_zh' and opts.strength and opts.pitch_mode == 'register'
+    backend = opts.full_alignment_backend
     lyrics = ()
     if lyrics_path:
         from .lyric_anchors import read_lrc
-        lyric_status = {'file': Path(lyrics_path).name, 'status': 'unused', 'detail': '当前未启用中文对齐'}
+        lyric_status = {'file': Path(lyrics_path).name, 'status': 'unused', 'detail': '当前处理未使用 LRC'}
         report['lyrics'] = lyric_status
         try:
             lyrics = read_lrc(lyrics_path)
@@ -284,22 +304,26 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
             log(f"[歌词] {lyric_status['detail']}")
         if capture is not None:
             capture['lyrics'] = lyrics
-    if opts.rhythm_mode == "full" and (rhythm_amount or chinese_pitch):
+    if opts.uses_full_alignment:
         from .full_align import align, pitch_mapping
         alignment_capture = capture if capture is not None else {}
         log('[节奏] 建立原唱对应')
         dry, rstat = align(dry, ref_vocal, C.VOC_SR, log=log,
                            strength=rhythm_amount, capture=alignment_capture,
-                           max_rate=opts.rhythm_max_rate, backend=opts.alignment_backend,
-                           offset_hint=-rhythm.wide_onset_offset(dry_f0,ref_f0) if opts.alignment_backend == 'hubertfa_zh' else 0.,
-                           lyrics=lyrics, dry_f0=dry_f0, ref_f0=ref_f0)
+                           max_rate=opts.rhythm_max_rate, backend=backend,
+                           offset_hint=-rhythm.wide_onset_offset(dry_f0,ref_f0) if (backend == 'hubertfa_zh' or opts.alignment_language == 'auto') else 0.,
+                           lyrics=lyrics, dry_f0=dry_f0, ref_f0=ref_f0, language=opts.alignment_language)
         report["rhythm"] = rstat
-        if lyrics and opts.alignment_backend == 'hubertfa_zh':
+        effective_backend = alignment_capture['rhythm_plan'].get('backend', backend)
+        report['options']['alignment_backend'] = effective_backend
+        if lyrics and effective_backend in ('hubertfa_zh', 'multilingual'):
             windows = rstat.get('lrc_windows', 0)
             if windows:
                 lyric_status.update(status='used', detail=f'采用 LRC 辅助定位（{windows} 段）', windows=windows)
             else:
-                lyric_status.update(status='fallback', detail='LRC 与音频匹配证据不足，使用自动识别')
+                detail = ('LRC 与音频匹配证据不足，使用自动识别' if not rstat.get('lyric_error')
+                          else '唱词识别不可用，未采用 LRC')
+                lyric_status.update(status='fallback', detail=detail)
             log(f"[歌词] {lyric_status['detail']}")
         rhythm_pieces = alignment_capture['rhythm_pieces']
         reference_shift = rstat.get("reference_shift_seconds", 0.)
@@ -329,9 +353,11 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
                     if capture is not None:
                         capture['inst_original'] = inst.copy()
         report["key_shift"] = key_shift_info
-        from .align import augment_pitch_correspondence
-        reference_times, reference_valid, acoustic_added = augment_pitch_correspondence(
-            dry_f0, ref_f0, reference_times, reference_valid, fps=C.F0_FRAME_RATE)
+        acoustic_added = 0
+        if effective_backend != 'multilingual' or (rhythm_amount > 0 and alignment_capture['rhythm_plan'].get('anchors')):
+            from .align import augment_pitch_correspondence
+            reference_times, reference_valid, acoustic_added = augment_pitch_correspondence(
+                dry_f0, ref_f0, reference_times, reference_valid, fps=C.F0_FRAME_RATE)
         pitch_reference = dict(reference_times=reference_times, reference_valid=reference_valid)
         report['pitch_reference'] = {'basis': 'independent_correspondence',
             'trusted_seconds': round(float(reference_valid.sum()) / C.F0_FRAME_RATE, 3),
@@ -483,7 +509,7 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
 
     song_len = inst.shape[1] if inst is not None else len(ref_vocal)
     # 原唱缺失内容时，保留的演唱可能超出原曲末尾；伴奏补静音而不是截字。
-    if opts.rhythm_mode == "full" and (rhythm_amount or chinese_pitch) and len(vocal) > song_len:
+    if opts.uses_full_alignment and len(vocal) > song_len:
         song_len = len(vocal)
         if inst is not None:
             inst = np.pad(inst, ((0, 0), (0, song_len - inst.shape[1])))
@@ -551,7 +577,8 @@ def run(dry_path, song_path=None, out_path=None, work_dir=None, opts=None, log=p
                 deessing=opts.mix_deess,harmonics=opts.mix_harmonics,reverb=opts.mix_reverb,
                 delay_amount=opts.mix_delay,duck=opts.mix_duck,
                 reference_vocal=ref_vocal[:n_mix],vocal_gain_db=opts.vocal_gain_db,capture=capture,
-                capture_vocal_mix=capture_vocal_mix,profile=opts.mix_profile,vocal_f0=corr_f0)
+                capture_vocal_mix=capture_vocal_mix,profile=opts.mix_profile,vocal_f0=corr_f0,
+                vst_effects=vst_effects,checkpoint=checkpoint,vocal_eq=opts.vocal_eq)
             report["mixing"] = effect_stats
         else:
             mixed = inst[:, :n_mix] + stereo[:, :n_mix]
