@@ -9,6 +9,7 @@ __pycache__/
 *.pyc
 build/
 dist/
+dist-release/
 .claude/
 .workbuddy/
 .playwright-mcp/

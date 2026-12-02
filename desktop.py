@@ -6,7 +6,102 @@ if not getattr(sys,"frozen",False):
     sys.path.insert(0,str(Path(__file__).resolve().parent/"src"))
 
 
+def _try_handle_shadow_manager_probe():
+    """在导入 PySide6/Qt 前使用标准库处理 THE SHADOW Manager 无界面探针。"""
+    args = sys.argv[1:]
+    is_version = "--shadow-version" in args
+    is_self_test = "--shadow-self-test" in args
+    if not is_version and not is_self_test:
+        return None
+
+    import json
+    import os
+    import re
+
+    def _read_version():
+        try:
+            import shadowvox
+            v = getattr(shadowvox, "__version__", None)
+            if v:
+                return str(v)
+        except Exception:
+            pass
+        candidates = [Path(__file__).resolve().parent / "src" / "shadowvox" / "__init__.py"]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.insert(0, Path(meipass) / "shadowvox" / "__init__.py")
+        for cand in candidates:
+            if cand.is_file():
+                m = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', cand.read_text(encoding="utf-8"))
+                if m:
+                    return m.group(1)
+        return "0.0.0"
+
+    version = _read_version()
+    checks = []
+    frozen = bool(getattr(sys, "frozen", False))
+    base_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+    if is_self_test:
+        checks.append({
+            "id": "entry",
+            "ok": True,
+            "detail": f"ShadowVox {version} ({'frozen' if frozen else 'source'})",
+        })
+        if frozen:
+            required = [
+                ("models", base_dir / "models" / "fcpe.onnx"),
+                ("ui", base_dir / "shadowvox" / "ui"),
+                ("ffmpeg", base_dir / "bin" / "ffmpeg.exe"),
+                ("signalsmith", base_dir / "bin" / "shadowvox-signalsmith.exe"),
+                ("denoise", base_dir / "bin" / "shadowvox-denoise.exe"),
+            ]
+            for cid, target in required:
+                ok = target.exists()
+                checks.append({
+                    "id": cid,
+                    "ok": ok,
+                    "detail": str(target.name) if ok else f"missing: {target.name}",
+                })
+        else:
+            ui_dir = Path(__file__).resolve().parent / "src" / "shadowvox" / "ui"
+            checks.append({
+                "id": "ui",
+                "ok": ui_dir.is_dir(),
+                "detail": "source ui assets present" if ui_dir.is_dir() else "missing src/shadowvox/ui",
+            })
+    else:
+        checks.append({"id": "version", "ok": True, "detail": version})
+
+    all_ok = all(bool(c.get("ok")) for c in checks)
+    payload = {
+        "schemaVersion": 1,
+        "productId": "shadowvox",
+        "version": version,
+        "ok": all_ok,
+        "checks": checks,
+    }
+    text = json.dumps(payload, ensure_ascii=False)
+    report_file = os.environ.get("SHADOW_PROBE_REPORT_FILE")
+    if report_file:
+        try:
+            rf = Path(report_file)
+            rf.parent.mkdir(parents=True, exist_ok=True)
+            rf.write_text(text, encoding="utf-8")
+        except Exception:
+            pass
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return 0 if all_ok else 1
+
+
 def main():
+    probe_rc = _try_handle_shadow_manager_probe()
+    if probe_rc is not None:
+        return probe_rc
     if len(sys.argv)==3 and sys.argv[1] in ('--density-worker','--master-worker','--effect-worker'):
         from shadowvox.vst_worker import serve
         if sys.argv[1] == '--density-worker':
