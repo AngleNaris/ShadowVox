@@ -1,4 +1,5 @@
 """音频读写与电平工具：统一用 ffmpeg 解码。"""
+import os
 import shutil
 import sys
 import subprocess
@@ -11,6 +12,9 @@ _FFMPEG = shutil.which("ffmpeg")
 
 
 def _ffmpeg_exe():
+    shared = _shared_tool("SHADOW_RUNTIME_FFMPEG")
+    if shared:
+        return shared
     bundled = Path(getattr(sys, "_MEIPASS", "")) / "bin" / "ffmpeg.exe"
     if getattr(sys,"frozen",False) and bundled.exists():
         return str(bundled)
@@ -20,6 +24,11 @@ def _ffmpeg_exe():
         if Path(cand).exists():
             return cand
     raise RuntimeError("未找到 ffmpeg，请先安装并加入 PATH")
+
+
+def _shared_tool(variable):
+    path = os.environ.get(variable)
+    return path if path and Path(path).is_absolute() and Path(path).is_file() else None
 
 
 def subprocess_options():
@@ -91,7 +100,7 @@ def save(path, data, sr):
 
 def duration_seconds(path):
     out = subprocess.run(
-        [shutil.which("ffprobe") or "ffprobe", "-v", "error", "-show_entries",
+        [_shared_tool("SHADOW_RUNTIME_FFPROBE") or shutil.which("ffprobe") or "ffprobe", "-v", "error", "-show_entries",
          "format=duration", "-of", "default=nw=1:nk=1", str(path)],
         stdout=subprocess.PIPE, check=True,
     ).stdout.decode().strip()
