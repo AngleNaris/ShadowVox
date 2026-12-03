@@ -7,6 +7,9 @@ if not getattr(sys,"frozen",False):
 
 
 def main():
+    if sys.argv[1:2] == ['--cli']:
+        from shadowvox.cli import main as cli_main
+        return cli_main(sys.argv[2:] or ['--help'])
     if len(sys.argv)==3 and sys.argv[1] in ('--density-worker','--master-worker','--effect-worker'):
         from shadowvox.vst_worker import serve
         if sys.argv[1] == '--density-worker':

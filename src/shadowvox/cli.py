@@ -6,7 +6,6 @@ from pathlib import Path
 
 from . import AUTHOR, __version__
 from .config import ALIGNMENT_LANGUAGES
-from .pipeline import Options, run, validate_reference
 
 
 def add_stem_arguments(parser):
@@ -65,6 +64,7 @@ def main(argv=None):
     ap.add_argument("--work", help="工作目录（分离缓存）")
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args(argv)
+    from .pipeline import Options, run, validate_reference
     try:
         validate_reference(a.song, a.reference_vocal, a.instrumental)
     except ValueError as exc:
@@ -158,6 +158,7 @@ def desktop_cli(argv):
         ap.add_argument('--'+key, type=int, default=DEFAULT_PARAMS[key], metavar='-100..100' if key == 'ratio' else '0..100',
                         help=f'{title}（默认 {DEFAULT_PARAMS[key]}）')
     a = ap.parse_args(args)
+    from .pipeline import validate_reference
     for key in ('correction', 'beauty', 'fusion', 'ratio', 'mixdown'):
         if not (-100 if key == 'ratio' else 0) <= getattr(a, key) <= 100:
             ap.error(f'--{key} 超出范围')
