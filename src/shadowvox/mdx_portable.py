@@ -3,6 +3,12 @@
 STFT 约定与 MDX 模型保持一致：periodic Hann、center reflect、未归一 FFT、
 立体声实部/虚部四通道。模型参数来自 models/mdx_model_data.json。
 """
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
 import numpy as np
 import onnxruntime as ort
 from scipy.fft import rfft, irfft
@@ -42,7 +48,28 @@ def istft(spectrum):
     return out[:,FFT//2:-FFT//2]
 
 
-def separate(song_path,log=print):
+def separate(song_path, log=print):
+    python = os.environ.get("SHADOW_RUNTIME_ONNX_PYTHON")
+    if python and Path(python).is_absolute() and Path(python).is_file():
+        sources = (Path(sys._MEIPASS) / "shared-worker" if getattr(sys, "frozen", False)
+                   else Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory(prefix="shadowvox-mdx-") as temp:
+            result = Path(temp) / "stems.npz"
+            child = subprocess.run(
+                [python, "-E", "-s", "-m", "shadowvox.mdx_worker", str(Path(song_path).resolve()),
+                 str(C.MODELS), str(result)], cwd=sources, capture_output=True,
+                encoding="utf-8", errors="replace", **audio.subprocess_options())
+            if child.returncode == 0:
+                with np.load(result, allow_pickle=False) as stems:
+                    log(f"[分离] 共享 ONNX · {python}")
+                    return {key: stems[key] for key in ("vocals", "instrumental")}
+            if child.returncode != 86:
+                raise RuntimeError(f"共享 ONNX 分离失败: {child.stderr[-1600:]}")
+            log("共享 Python 缺少 MDX 依赖，使用包内环境")
+    return _separate_local(song_path, C.MODELS, log)
+
+
+def _separate_local(song_path, model_dir, log):
     mix,_ = audio.load(song_path,sr=C.VOC_SR,channels=2)
     peak = audio.peak(mix)
     if peak < 1e-7:
@@ -52,7 +79,7 @@ def separate(song_path,log=print):
     pad=gen+trim-(mix.shape[-1]%gen)
     padded=np.pad(normalized,((0,0),(trim,pad)))
     out=np.zeros_like(padded);weight=np.zeros(padded.shape[-1],np.float32)
-    session=ort.InferenceSession(str(C.MODELS/"Kim_Vocal_2.onnx"),providers=_default_providers())
+    session=ort.InferenceSession(str(model_dir/"Kim_Vocal_2.onnx"),providers=_default_providers())
     log(f"[分离] Kim Vocal 2 · {session.get_providers()[0]}")
     step=int(CHUNK*.75)
     starts=list(range(0,padded.shape[-1],step))

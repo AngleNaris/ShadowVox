@@ -94,6 +94,8 @@ windows=Path(os.environ['SystemRoot'])
 # 构建进程继承的外部工具 PATH 可能提供不兼容的同名 ICU/UCRT DLL。
 os.environ['PATH']=os.pathsep.join(map(str,[Path(sys.executable).parent,sys.base_prefix,
                                           qt_runtime,windows/'System32',windows]))
+for module in ('__init__', 'config', 'audio', 'mdx_portable', 'mdx_worker', 'vocoder', 'mel'):
+    datas.append((str(root/'src'/'shadowvox'/f'{module}.py'), 'shared-worker/shadowvox'))
 a=Analysis([str(root/'desktop.py')],pathex=[str(root/'src')],datas=datas,binaries=binaries,
            hiddenimports=['tiktoken_ext.openai_public','PySide6.QtWebEngineWidgets','PySide6.QtWebEngineCore','PySide6.QtWebChannel'],
            excludes=['torchvision','torchaudio','audio_separator','onnx2torch','onnx',
