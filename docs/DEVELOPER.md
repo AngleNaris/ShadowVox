@@ -2,7 +2,7 @@
 
 本文档面向接手维护和二次开发 ShadowVox 的开发者，系统介绍项目现状、整体架构、代码目录、本地开发与调试、测试验收、单文件发布以及交接注意事项。
 
-- **当前版本**：`9.7.0`（定义于 [src/shadowvox/\_\_init\_\_.py](../src/shadowvox/__init__.py)）
+- **当前版本**：`9.7.1`（定义于 [src/shadowvox/\_\_init\_\_.py](../src/shadowvox/__init__.py)）
 - **目标平台**：Windows 10 / 11 x64（本地离线运行，不上传音频）
 - **核心技术栈**：Python 3.13、PySide6 + QtWebEngine + QWebChannel、ONNX Runtime (DirectML/CPU)、PyTorch (CPU, Whisper)、Numba、Pedalboard (VST3)、Signalsmith Stretch (C++17)、DeepFilterNet3 (Python 3.12 独立进程)、FFmpeg
 - **相关文档**：
@@ -288,9 +288,9 @@ QtWebEngine 不支持无头 `offscreen` 模式，以下命令需在真实 Window
 
 ```powershell
 .venv\Scripts\python.exe tools/verify_release.py `
-  --exe dist\ShadowVox-9.7.0.exe `
+  --exe dist\ShadowVox-9.7.1.exe `
   --request path\to\request.json `
-  --out out\releases\9.7.0\verification
+  --out out\releases\9.7.1\verification
 ```
 
 `verify_release.py` 会在**精简 PATH、隔离 `%LOCALAPPDATA%`、禁用外网 (`SHADOWVOX_OFFLINE_TEST=1`)** 下完成：
@@ -301,7 +301,7 @@ QtWebEngine 不支持无头 `offscreen` 模式，以下命令需在真实 Window
 ### 4. `ShadowVox.spec` 关键打包坑点备忘
 
 - **DLL 污染防护**：构建机 PATH 中的 Poppler / libheif / 其他工具常携带旧版 `msvcp140*.dll`、`vcruntime140*.dll` 或不兼容的 `icu*.dll`、`ucrtbase.dll`，会导致目标机 `QtCore` 导入失败。`ShadowVox.spec` 已主动收敛构建 `PATH`、统一替换为 PySide6 随包 VC 运行库，并剔除系统级 ICU/UCRT/api-ms-win DLL。**切勿随意删除这些过滤逻辑**，且每次调整 spec 后必须在干净 PATH 下做原生 GUI 验收。
-- **单文件体积**：完整包约 1.1 GB（主要来自 `hubertfa` 415 MB + `whisper-base` 138 MB + PyTorch CPU + QtWebEngine Chromium + 其余 ONNX 模型）。发布 GitHub Release 时通常用 7-Zip 分卷（如 `7z a -v300m ShadowVox-9.7.0.7z ShadowVox-9.7.0.exe`）并附带 `.sha256`。
+- **单文件体积**：完整包约 1.1 GB（主要来自 `hubertfa` 415 MB + `whisper-base` 138 MB + PyTorch CPU + QtWebEngine Chromium + 其余 ONNX 模型）。发布 GitHub Release 时通常用 7-Zip 分卷（如 `7z a -v300m ShadowVox-9.7.1.7z ShadowVox-9.7.1.exe`）并附带 `.sha256`。
 
 ---
 
