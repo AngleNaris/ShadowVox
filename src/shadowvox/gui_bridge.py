@@ -563,6 +563,17 @@ class Bridge(QObject):
             shutil.rmtree(Path(self.work_override or C.WORK_DIR), ignore_errors=True)
         return self.cacheInfo()
 
+    @Slot(str, int, str, result=str)
+    def presetSlots(self, op, slot, payload):
+        from .preset_slots import slots
+        try:
+            value = json.loads(payload)
+            data = slots(op, slot, snapshot=value if op == 'save' else None,
+                         legacy=value if op == 'list' else None)
+            return json.dumps({'ok':True,'data':data}, ensure_ascii=False)
+        except Exception as error:
+            return json.dumps({'ok':False,'error':str(error)})
+
     def plugin_index(self):
         return C.DATA_ROOT/'settings'/'vst3'/'plugins.json'
 

@@ -21,12 +21,24 @@ def add_lyrics_arguments(parser):
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == 'workbench':
+        from .agent_workbench import main as workbench
+        return workbench(argv[1:])
+    if argv and argv[0] == 'preset':
+        from .preset_slots import main as preset_command
+        return preset_command(argv[1:])
+    if argv and argv[0] == 'vst':
+        from .agent_audio import vst_cli
+        return vst_cli(argv[1:])
+    if argv and argv[0] == 'audition':
+        from .agent_audio import audition
+        return audition(argv[1:])
     if argv and argv[0] in ('desktop', 'batch', 'check-update'):
         return desktop_cli(argv)
     ap = argparse.ArgumentParser(
         prog="shadowvox",
         description="给一轨干声和原曲，自动按原唱音高修正并混成成品。",
-        epilog="桌面处理链：shadowvox desktop --help。批量处理：shadowvox batch --help。更新：shadowvox check-update。",
+        epilog="工作台会话：shadowvox workbench --help。手动预设槽：shadowvox preset --help。插件分配和编辑器：shadowvox vst --help。对照、等响、差值试听：shadowvox audition --help。桌面处理链：shadowvox desktop --help。批量处理：shadowvox batch --help。更新：shadowvox check-update。",
     )
     ap.add_argument('--version', action='version', version=f'ShadowVox {__version__} · {AUTHOR}')
     ap.add_argument("dry", help="干声文件（wav/mp3/flac…）")
@@ -150,6 +162,17 @@ def desktop_cli(argv):
     ap.add_argument('--quiet', action='store_true', help='省略处理进度')
     ap.add_argument('--no-post', dest='mix_effects', action='store_false', help='关闭后期总开关')
     ap.add_argument('--dry-has-backing', action='store_true', help='先分离干音中混入的伴奏')
+    from .agent_audio import FINE, EQ, assignments, plugin_routes, apply_slot
+    ap.add_argument('--preset-slot', type=int, choices=range(1,10), help='Apply a saved desktop preset before CLI overrides')
+    ap.add_argument('--vst', action='append', default=[], metavar='STAGE=PLUGIN.vst3',
+                    help='Override declip, compression or deess for this render')
+    ap.add_argument('--use-vst-profile', action='store_true', help='Apply enabled desktop plugin assignments')
+    ap.add_argument('--fine', action='append', default=[], metavar='KEY=VALUE',
+                    help='Repeatable fine control: ' + ', '.join(f'{k} {lo}..{hi}' for k, (lo, hi) in FINE.items()))
+    ap.add_argument('--eq', action='append', default=[], metavar='BAND=DB',
+                    help='Vocal EQ -6..6 dB: ' + ', '.join(EQ))
+    ap.add_argument('--save-original-stems', action='store_true', help='Export the reference vocal and accompaniment')
+    ap.add_argument('--save-processed-vocal', action='store_true', help='Export the processed dry vocal')
     from .presets import GENRE_NAMES
     ap.add_argument('--genre', choices=GENRE_NAMES, default='',
                     help='启用独立曲风配方（绕过五轴手动滑杆）')
@@ -163,6 +186,16 @@ def desktop_cli(argv):
         if not (-100 if key == 'ratio' else 0) <= getattr(a, key) <= 100:
             ap.error(f'--{key} 超出范围')
     params = {key: getattr(a, key) for key in DEFAULT_PARAMS}
+    try:
+        params.update(vst_effects=plugin_routes(a.vst,a.use_vst_profile), fine_tuning=assignments(a.fine, FINE), vocal_eq=assignments(a.eq, EQ),
+                      save_original_stems=a.save_original_stems, save_processed_vocal=a.save_processed_vocal)
+        if a.preset_slot is not None:
+            if a.genre: ap.error('--preset-slot and --genre select different modes')
+            apply_slot(a.preset_slot, params, args)
+    except (OSError, ValueError) as exc:
+        ap.error(str(exc))
+    if a.genre and a.fine:
+        ap.error('--genre uses its own fine control recipe')
     if a.genre:
         params['genre_preset'] = a.genre
     if a.lyrics:

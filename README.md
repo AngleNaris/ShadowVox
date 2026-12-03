@@ -138,3 +138,7 @@ ShadowVox 本项目源代码采用 **[GNU Affero General Public License v3.0 (AG
 > - 本项目所依赖的**第三方组件与预训练模型权重各自独立适用其原始许可**，不受本项目 AGPL-3.0 覆盖；其中包含带非商业限制的 `PC-NSF-HiFiGAN` 权重（CC BY-NC-SA 4.0）以及再分发授权待上游确认的 `DeepFilterNet3` 权重。如需公开发布整合包或商用，请务必先行核对[第三方组件说明](./THIRD_PARTY.txt)。
 
 版权所有 © 2026 **繁星之子卡萨蒂亚**。
+
+运行 `shadowvox audition BEFORE.wav AFTER.wav NEW.wav --track delta --equal-loudness` 导出与工作台相同的等响差值信号；track 也可选 before 或 after。desktop 与 batch 命令支持可重复的 `--fine KEY=VALUE`、`--eq BAND=DB`、原始分轨及处理后干音导出。用 `--use-vst-profile` 读取桌面已有的启用分配，用 `--vst compression=PATH.vst3` 为本次处理指定插件。`vst list` 显示现有分配，`vst editor PATH` 打开已登记的原生编辑器。
+
+用 `shadowvox preset --help` 查看与桌面共享的九个预设槽。处理时用 `desktop --preset-slot N` 或 `batch --preset-slot N` 选槽，可显式覆盖参数。运行 `shadowvox workbench --help` 查看逐行 JSON 协议、状态与播放控制。

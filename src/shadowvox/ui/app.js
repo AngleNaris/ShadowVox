@@ -545,10 +545,17 @@ function renderPresets() {
 }
 function disarm() { clearTimeout(armTimer); armed = null; renderPresets(); }
 function flashPad(n) { const pad = $(`.pad[data-slot="${n}"]`); pad.classList.remove('flash'); void pad.offsetWidth; pad.classList.add('flash'); }
-function savePreset(n) {
+async function syncPresetSlots(op = 'list', slot = 0, value = null) {
+  if (!bridge) return false;
+  const reply = JSON.parse(await call('presetSlots', op, slot, JSON.stringify(value)));
+  if (!reply.ok) { announce(reply.error); return false; }
+  presets = reply.data; renderPresets(); return true;
+}
+async function savePreset(n) {
   if (activeGenre) { announce('曲风预设模式下无法保存到手动预设槽，请先切回手动调节'); return; }
-  presets[n] = presetSnapshot();
-  store.set('presets', presets); flashPad(n); announce(`已保存预设 ${n}`);
+  const value = presetSnapshot();
+  if (bridge) { if (!await syncPresetSlots('save', n, value)) return; }
+  else { presets[n] = value; store.set('presets', presets); } flashPad(n); announce(`已保存预设 ${n}`);
 }
 function presetClick(n) {
   if (armed === n) { disarm(); savePreset(n); renderPresets(); return; }
@@ -574,9 +581,12 @@ function applyPreset(p) {
   paint(); changed();
   refreshSound();
 }
-function presetArm(n) {
+async function presetArm(n) {
   if (!presets[n]) return;
-  if (armed === n) { delete presets[n]; store.set('presets', presets); disarm(); announce(`已删除预设 ${n}`); return; }
+  if (armed === n) {
+    if (bridge) { if (!await syncPresetSlots('delete', n)) return; }
+    else { delete presets[n]; store.set('presets', presets); }
+    disarm(); announce(`已删除预设 ${n}`); return; }
   disarm(); armed = n; renderPresets(); armTimer = setTimeout(disarm, PRESET_ARM_MS);
 }
 
@@ -2492,6 +2502,8 @@ init();
 if (window.qt?.webChannelTransport) {
   new QWebChannel(window.qt.webChannelTransport, channel => {
     bridge = channel.objects.bridge;
+    void syncPresetSlots('list', 0, store.get('presets', {}));
+    window.addEventListener('focus', () => { void syncPresetSlots(); });
     bridge.stage.connect(onStage); bridge.finished.connect(onFinished); bridge.failed.connect(onFailed);
     bridge.playerState.connect(onPlayerState); bridge.waveform.connect(onWaveform); bridge.waveformSegment.connect(onWaveSegment);
     bridge.draftState.connect(onDraftState); bridge.versionLoaded.connect(onVersionLoaded);

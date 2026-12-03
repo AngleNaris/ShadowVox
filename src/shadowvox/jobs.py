@@ -216,6 +216,8 @@ def run_batch(items, output, params, *, work=None, log=print, update=lambda _: N
                     raise ValueError(f'音频文件不可用：{path}')
             overrides = {key: item[key] for key in ('dry_has_backing', 'alignment_language') if key in item}
             options = options_from({**params, **overrides})
+            if params.get('vst_effects'):
+                options = replace(options, vst_effects=params['vst_effects'])
             with tempfile.TemporaryDirectory(prefix='shadowvox-batch-') as session:
                 result = export_job(dry, reference.pop('song', None), output, options, session, work=work,
                                     log=checkpoint, **reference,
